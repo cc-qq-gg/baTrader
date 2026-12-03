@@ -42,6 +42,13 @@ uv run batrader resume              # 解除停机
 真实数据 6.2 年全量回放与 10bp 回测终值相差约 +0.03%（5,784,956 vs 5,783,113，初始 10,000），
 属于费用扣减顺序差异，不是策略逻辑差异。
 
+## 测试
+
+```bash
+uv run pytest                                            # 默认套件，不访问网络
+BATRADER_NETWORK=1 uv run pytest tests/test_network.py   # 真实公共行情集成测试（只读、不下单）
+```
+
 ## 实盘执行（L3）
 
 ```bash
@@ -72,6 +79,9 @@ uv run batrader live-state            # 查看实盘本地状态 JSON
   需人工核对后用 `live --sync` 采纳。
 - **数据时效**：实盘行情走 ccxt，最后收盘 bar 超过 `live_max_staleness_hours`（9h）
   拒绝交易。
+- **公共行情域**：只读行情默认走官方 `https://data-api.binance.vision`（免密钥、
+  不受 api.binance.com 地区限制），ccxt 只加载 spot 市场；可用 `execution.data_api_base`
+  覆盖或置空回退默认域。带密钥的交易客户端仍走 testnet/主网交易域。
 - **故障降级**：行情/余额失败写审计并跳过；下单异常记 `unknown` 订单，下轮查回，
   绝不盲目重发。
 

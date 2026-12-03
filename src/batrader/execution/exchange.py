@@ -165,7 +165,12 @@ class BinanceExchange:
         params: dict = {
             "enableRateLimit": True,
             "timeout": 20_000,
-            "options": {"defaultType": "spot", "adjustForTimeDifference": True},
+            # ccxt 默认同时拉 spot/linear/inverse，合约域在部分地区不可达；本策略只做现货
+            "options": {
+                "defaultType": "spot",
+                "adjustForTimeDifference": True,
+                "fetchMarkets": ["spot"],
+            },
         }
         if self.cfg.execution.proxy:
             params["proxies"] = {"http": self.cfg.execution.proxy, "https": self.cfg.execution.proxy}
@@ -180,6 +185,11 @@ class BinanceExchange:
         client = ccxt.binance(params)
         if with_keys and self.testnet:
             client.set_sandbox_mode(True)
+        if not with_keys and self.cfg.execution.data_api_base:
+            # 官方公共行情域：不受 api.binance.com 地区限制，只读、免密钥
+            base = self.cfg.execution.data_api_base.rstrip("/")
+            client.urls["api"]["public"] = f"{base}/api/v3"
+            client.urls["api"]["v1"] = f"{base}/api/v1"
         return client
 
     def _ensure_trade(self):
