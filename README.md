@@ -42,19 +42,53 @@ uv run batrader resume              # 解除停机
 真实数据 6.2 年全量回放与 10bp 回测终值相差约 +0.03%（5,784,956 vs 5,783,113，初始 10,000），
 属于费用扣减顺序差异，不是策略逻辑差异。
 
-数据全部落为 CSV：原始归档在 `data/raw/`，合并后的 K 线在 `data/klines/`，
-每个标的配一份 `data/manifests/*.json`（行数、首末时间、sha256、缺口）。
+## 实盘执行（L3）
 
-## 当前边界（L2）
+```bash
+uv run batrader live --dry-run        # 不连账户：ccxt 公共行情 + 纸面撮合，验证链路
+uv run batrader live --reconcile      # 只对账，打印交易所权益/持仓与本地状态漂移
+uv run batrader live --sync           # 采纳交易所余额到本地状态（人工核对后使用）
+uv run batrader live --once           # 对 testnet（默认）执行一次
+uv run batrader live --loop           # 常驻轮询，step 幂等
+uv run batrader live-state            # 查看实盘本地状态 JSON
+```
 
-- 只做历史数据 + 回测 + 纸面执行 + 只读看板；**不发出任何真实订单**。
-- 数据源为 Binance Vision 归档（免密钥）。日包次日发布，因此最后一根通常滞后
-  1 天以内；`max_staleness_hours = 30` 是与之匹配的阈值。L3 接入 ccxt 实时行情后收紧。
-- 纸面执行以"bar 回放"为准：处理到哪根 bar，就用那根的收盘价成交；
-  不是逐笔实时撮合。L3 才引入实时行情与真实下单。
+安全语义：
+
+- **默认 testnet**：`execution.testnet = true`。主网必须显式 `--mainnet` 且设置
+  `BATRADER_ALLOW_MAINNET=1`，否则拒绝启动。
+- **密钥分离**：`config/secrets.toml` 不入库；缺密钥时非 dry-run 直接报配置错误。
+- **只交易最近一根已收盘 bar**：未收盘 bar 丢弃；停机错过多个 bar 时只处理最新一根
+  （`live_skip_bars` 审计），不补历史信号。
+- **幂等下单**：`clientOrderId = bt + sha1(bar|symbol|side)[:24]`；重试/重启先按
+  clientOrderId 查回已有订单，不重复下单。
+- **成交确认与部分成交**：市价单轮询至 `closed` 或 `live_order_timeout_seconds`；
+  未确认订单写入状态 `pending_orders`，`last_bar` 不推进，下一轮按 clientOrderId 恢复。
+  页面会提示待确认订单，禁止手工重复下单。
+- **交易规则取整**：按交易所 `stepSize / minQty / minNotional` 向下取整，过小调仓跳过
+  （`min_qty / min_notional / dust` 审计），买入预留 `live_fee_buffer`。
+- **启动/每轮对账**：交易所余额与本地 `cash/positions/equity` 逐项比对；权益或持仓漂移
+  超过 `live_reconcile_tolerance_pct`（默认 1%）即拦截交易（`reconcile_drift`），
+  需人工核对后用 `live --sync` 采纳。
+- **数据时效**：实盘行情走 ccxt，最后收盘 bar 超过 `live_max_staleness_hours`（9h）
+  拒绝交易。
+- **故障降级**：行情/余额失败写审计并跳过；下单异常记 `unknown` 订单，下轮查回，
+  绝不盲目重发。
+
+## 当前边界（L3）
+
+- 数据层仍以 Binance Vision 归档为历史来源；实盘仅用 ccxt 公共行情补齐最近
+  `max(400, n×3)` 根 bar，并与本地 CSV 合并（交易所数据优先）。
+- 纸面执行仍是 bar 回放，不是逐笔撮合；实盘市价单的实际滑点只能事后对账。
+- 实盘状态与纸面状态分文件：`data/state/live_state.json` 与 `paper_state.json`，
+  dry-run 再用 `live_state.dryrun.json`，互不覆盖。
+- 未接入：止损/风控覆盖层、多账户、订单簿/限价单、Web 手动下单。
 - 与 bigA 的卡片口径不同：卡片是 OKX 5m 重采样，本项目是 Binance 4h。
   量级与行为应一致（10bp：约 578× / CAGR 180% / MDD −59% / OOS 2.9×），
   但不应逐位对比。
+
+数据全部落为 CSV：原始归档在 `data/raw/`，合并后的 K 线在 `data/klines/`，
+每个标的配一份 `data/manifests/*.json`（行数、首末时间、sha256、缺口）。
 
 ## 目录
 
@@ -70,9 +104,11 @@ src/batrader/
   data/pipeline.py          抓取→合并→清单→校验→价格面板
   strategy/momentum.py      动量、排名、滞回状态机
   strategy/backtest.py      回测引擎与指标
-  execution/state.py        纸面账户状态 + 原子快照 + journal
+  execution/state.py        执行账户状态 + 原子快照 + journal + pending 订单
   execution/broker.py       纸面撮合（费用/滑点/最小成交额）
-  execution/engine.py       幂等 step、回放、停机与陈旧数据保护、对账
+  execution/engine.py       纸面幂等 step、回放、停机与陈旧数据保护、对账
+  execution/exchange.py     ccxt 适配、交易规则取整、幂等下单与成交确认
+  execution/live.py         实盘引擎：最近收盘 bar、部分成交恢复、余额对账与漂移拦截
   execution/scheduler.py    轮询调度与心跳
   web/app.py + templates/   本地看板
   cli.py                    命令行入口
@@ -83,10 +119,13 @@ tests/                      pytest（信号/回测/校验/解析/页面）
 
 每个环节都写 JSONL（`logs/audit-YYYYMMDD.jsonl`，含 `run_id` 与递增 `seq`）：
 `fetch`（start/progress/done）、`clean`（merged）、`validate`（result）、
-`signal`（panel_ready/backtest_done/snapshot/bar_decision）、`order`（fill）、
-`reconcile`（ok/drift）、`execution`（bootstrap/skip/reset/catchup_trim）、
+`signal`（panel_ready/backtest_done/snapshot/bar_decision）、
+`order`（fill/pending/pending_unresolved/recovered_fill/rejected/skip/unknown）、
+`reconcile`（ok/drift/state_ok/sync）、`execution`（bootstrap/skip/reset/catchup_trim/live_skip_bars）、
+`exchange`（client_ready/order_created/order_settled/order_timeout/order_retry/retry/panel_error）、
 `scheduler`（start/tick/stop/error）。
 应用日志在 `logs/batrader.log`（滚动 5×5MB）。
+实盘订单流水另有 `data/state/live_journal.jsonl`（含 clientOrderId、成交价、费用、权益）。
 
 ## 密钥
 
@@ -98,10 +137,11 @@ api_key = "..."
 secret = "..."
 ```
 
-L1 回测不需要密钥。实盘相关改动在 L2/L3 才启用，当前默认 `mode = "paper"`。
+L1 回测与 L2 纸面不需要密钥；L3 实盘（含 testnet）才读取。当前默认 `mode = "paper"`。
 
 ## 路线
 
-- **L2**：纸面执行器 + 4h 调度 + 状态机 + 幂等 + 对账 + kill switch。
-- **L3**：实盘 Binance 执行硬化（ccxt、交易对精度、重试、部分成交、余额校验、
-  启动对账、testnet 演练）。
+- **L2（已完成）**：纸面执行器 + 4h 调度 + 状态机 + 幂等 + 对账 + kill switch。
+- **L3（已完成）**：ccxt 实盘适配、交易规则取整、重试与幂等 clientOrderId、
+  部分成交恢复、余额对账与漂移拦截、testnet 默认与主网显式确认、dry-run 演练。
+- **后续**：实盘告警（Telegram/邮件）、订单簿/限价单、独立风控覆盖层、长跑对账报表。

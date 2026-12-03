@@ -23,7 +23,8 @@ manifest_dir = "data/manifests"
 backtest_dir = "data/backtest"
 state_dir = "data/state"
 max_gap_multiplier = 1.5    # 相邻 bar 间隔超过 1.5 倍周期视为缺口
-# Vision 日包次日才发布，最坏滞后接近 28h；L2 接入 ccxt 实时行情后再收紧到 9h
+# Vision 日包次日才发布，最坏滞后接近 28h，数据层按 30h 校验；
+# 实盘行情直接走 ccxt，用 live_max_staleness_hours=9 单独收紧。
 max_staleness_hours = 30
 
 [execution]
@@ -38,6 +39,13 @@ paper_fee_bps = 10.0        # 纸面撮合单边手续费
 paper_slippage_bps = 0.0    # 纸面滑点；0 时纸面净值应与 10bp 回测一致
 catchup_limit = 2000        # 单次最多补处理的 bar 数，防止长时间停机后一次性刷单
 poll_seconds = 300          # 调度轮询间隔；step 幂等，重复轮询不会重复成交
+live_max_staleness_hours = 9      # 实盘：最后收盘 bar 超过 9h 拒绝交易
+live_order_timeout_seconds = 45   # 市价单等待成交确认的上限
+live_order_poll_seconds = 2.0     # 成交确认轮询间隔
+live_max_retries = 3              # 行情/余额/下单（按 clientOrderId 查回）重试次数
+live_reconcile_tolerance_pct = 1.0  # 本地与交易所权益/持仓漂移超过 1% 即拦截
+live_min_rebalance_notional = 5.0   # 小于该金额的调仓不执行
+live_fee_buffer = 0.002             # 买入预留 0.2% 给手续费与滑点
 
 [web]
 host = "127.0.0.1"

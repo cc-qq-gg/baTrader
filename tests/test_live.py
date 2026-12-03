@@ -1,0 +1,367 @@
+from __future__ import annotations
+
+import json
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from batrader.config import load_config
+from batrader.execution.live import LiveEngine
+from batrader.execution.state import PaperState, load_state
+
+TOML = """
+[strategy]
+name = "demo"
+universe = ["BTCUSDT", "ETHUSDT"]
+interval = "4h"
+momentum = "px_ma"
+n = 10
+entry = 0.01
+exit = 0.0
+top_k = 1
+cost_bps = 10.0
+cost_bps_stress = 20.0
+start = "2024-01-01"
+oos_start = "2024-01-01"
+
+[data]
+klines_dir = "data/klines"
+manifest_dir = "data/manifests"
+backtest_dir = "data/backtest"
+state_dir = "data/state"
+max_staleness_hours = 30
+
+[execution]
+mode = "live"
+testnet = true
+paper_capital = 10000.0
+paper_fee_bps = 10.0
+live_max_staleness_hours = 9
+live_order_timeout_seconds = 1
+live_order_poll_seconds = 0.1
+live_max_retries = 2
+live_reconcile_tolerance_pct = 1.0
+live_min_rebalance_notional = 5.0
+live_fee_buffer = 0.002
+"""
+
+MARKETS = {
+    "BTC/USDT": {
+        "limits": {"amount": {"min": 0.00001, "step": 0.00001}, "cost": {"min": 5.0}, "price": {"min": 0.01}},
+        "precision": {"amount": 5, "price": 2},
+    },
+    "ETH/USDT": {
+        "limits": {"amount": {"min": 0.0001, "step": 0.0001}, "cost": {"min": 5.0}, "price": {"min": 0.01}},
+        "precision": {"amount": 4, "price": 2},
+    },
+}
+
+
+def _cfg(tmp_path):
+    (tmp_path / "config").mkdir()
+    p = tmp_path / "config" / "strategy.toml"
+    p.write_text(TOML, encoding="utf-8")
+    return load_config(p)
+
+
+def _panel(n: int = 60, crash: int = 0) -> pd.DataFrame:
+    idx = pd.date_range("2024-01-01", periods=n + crash, freq="4h")
+    t = np.arange(n)
+    btc = 100 * np.exp(0.006 * t)
+    eth = 100 * np.exp(-0.001 * t)
+    if crash:
+        tail = btc[-1] * np.exp(-0.06 * np.arange(1, crash + 1))
+        btc = np.concatenate([btc, tail])
+        eth = np.concatenate([eth, eth[-1] * np.ones(crash)])
+    return pd.DataFrame({"BTCUSDT": btc, "ETHUSDT": eth}, index=idx)
+
+
+class FakeClient:
+    def __init__(self, panel: pd.DataFrame, delayed: bool = False, partial: bool = False):
+        self.panel = panel
+        self.free = {"USDT": 10000.0}
+        self.total = {"USDT": 10000.0}
+        self.created: list[dict] = []
+        self.orders: dict[str, dict] = {}
+        self.delayed = delayed
+        self.partial = partial
+        self.release = False
+        self.release_polls = 0
+
+    def _sym(self, ccxt_symbol: str) -> str:
+        return ccxt_symbol.replace("/", "")
+
+    def load_markets(self):
+        return MARKETS
+
+    def fetch_ohlcv(self, symbol, timeframe, limit=None):
+        series = self.panel[self._sym(symbol)]
+        if limit:
+            series = series.iloc[-limit:]
+        rows = []
+        for ts, px in series.items():
+            ms = int(ts.timestamp() * 1000)
+            rows.append([ms, px, px, px, px, 1.0])
+        return rows
+
+    def fetch_balance(self):
+        return {"free": dict(self.free), "total": dict(self.total)}
+
+    def _last_price(self, symbol: str) -> float:
+        return float(self.panel[self._sym(symbol)].iloc[-1])
+
+    def _apply(self, order: dict, amount: float, close: bool) -> None:
+        base = order["_ccxt"].split("/")[0]
+        px = self._last_price(order["_ccxt"])
+        notional = amount * px
+        fee = notional * 0.001
+        if order["side"] == "buy":
+            self.free["USDT"] = self.free.get("USDT", 0.0) - notional - fee
+            self.free[base] = self.free.get(base, 0.0) + amount
+        else:
+            self.free["USDT"] = self.free.get("USDT", 0.0) + notional - fee
+            self.free[base] = self.free.get(base, 0.0) - amount
+        self.total = dict(self.free)
+        order["filled"] = order.get("filled", 0.0) + amount
+        order["_fee_total"] = order.get("_fee_total", 0.0) + fee
+        order.update(
+            status="closed" if close else "open",
+            average=px,
+            cost=order["filled"] * px,
+            fee={"cost": order["_fee_total"], "currency": "USDT"},
+        )
+
+    def create_order(self, symbol, type_, side, amount, price=None, params=None):
+        cid = (params or {}).get("newClientOrderId")
+        oid = f"o{len(self.created) + 1}"
+        order = {
+            "id": oid, "clientOrderId": cid, "status": "open", "filled": 0.0,
+            "average": 0.0, "cost": 0.0, "side": side, "_ccxt": symbol, "_amount": amount,
+        }
+        self.created.append(order)
+        self.orders[oid] = order
+        self.orders[cid] = order
+        if self.partial:
+            self._apply(order, amount * 0.4, close=False)
+        elif not self.delayed:
+            self._apply(order, amount, close=True)
+        return {k: v for k, v in order.items() if k != "_ccxt"}
+
+    def fetch_order(self, oid, symbol):
+        order = self.orders.get(oid)
+        if order is None:
+            raise RuntimeError("order not found")
+        if order["status"] != "closed" and self.release:
+            remaining = order["_amount"] - order["filled"]
+            if remaining > 0:
+                self._apply(order, remaining, close=True)
+            else:
+                order["status"] = "closed"
+        return {k: v for k, v in order.items() if k != "_ccxt"}
+
+
+def _engine(cfg, client, *, delayed=False, monkeyclock=None):
+    from batrader.execution.exchange import BinanceExchange
+
+    client.delayed = delayed
+    sleep = (lambda s: monkeyclock.update(t=monkeyclock["t"] + s)) if monkeyclock else (lambda _: None)
+    ex = BinanceExchange(cfg, client=client, sleep=sleep)
+    return LiveEngine(cfg, ex)
+
+
+def _now_after(panel: pd.DataFrame, hours: float = 5.0):
+    return (panel.index[-1] + pd.Timedelta(hours=hours)).to_pydatetime()
+
+
+def test_live_buys_on_latest_signal_and_syncs_balance(tmp_path):
+    cfg = _cfg(tmp_path)
+    panel = _panel()
+    client = FakeClient(panel)
+    engine = _engine(cfg, client)
+
+    res = engine.step(panel, now=_now_after(panel))
+    assert not res.skipped
+    assert res.processed == 1
+    assert len(client.created) == 1
+    assert client.created[0]["side"] == "buy"
+    st = engine.load()
+    assert st.last_bar == str(panel.index[-1])
+    assert st.positions.get("BTCUSDT", 0) > 0
+    assert 0 <= st.cash < 200
+    assert st.trades == 1
+    journal = (tmp_path / "data" / "state" / "live_journal.jsonl").read_text(encoding="utf-8")
+    rec = json.loads(journal.splitlines()[0])
+    assert rec["client_order_id"] and rec["side"] == "buy"
+
+
+def test_live_second_tick_is_idempotent(tmp_path):
+    cfg = _cfg(tmp_path)
+    panel = _panel()
+    client = FakeClient(panel)
+    engine = _engine(cfg, client)
+    now = _now_after(panel)
+    engine.step(panel, now=now)
+    res = engine.step(panel, now=now)
+    assert res.processed == 0
+    assert len(client.created) == 1
+
+
+def test_live_exits_to_cash_when_momentum_breaks(tmp_path):
+    cfg = _cfg(tmp_path)
+    panel = _panel()
+    client = FakeClient(panel)
+    engine = _engine(cfg, client)
+    engine.step(panel, now=_now_after(panel))
+    assert engine.load().positions
+
+    crashed = _panel(crash=6)
+    res = engine.step(crashed, now=_now_after(crashed))
+    assert res.processed == 1
+    assert client.created[-1]["side"] == "sell"
+    st = engine.load()
+    assert st.positions == {}
+    assert st.last_bar == str(crashed.index[-1])
+
+
+def test_pending_order_blocks_then_recovers_without_duplicate(tmp_path, monkeypatch):
+    cfg = _cfg(tmp_path)
+    panel = _panel()
+    client = FakeClient(panel, delayed=True)
+    clock = {"t": 0.0}
+    monkeypatch.setattr("batrader.execution.exchange.time.monotonic", lambda: clock["t"])
+    engine = _engine(cfg, client, delayed=True, monkeyclock=clock)
+    now = _now_after(panel)
+
+    first = engine.step(panel, now=now)
+    assert first.skipped and first.reason == "pending_order"
+    st = engine.load()
+    assert st.last_bar == str(panel.index[-2])  # 未推进
+    assert len(st.pending_orders) == 1
+    assert len(client.created) == 1
+
+    client.release = True
+    second = engine.step(panel, now=now)
+    assert second.processed == 1
+    st = engine.load()
+    assert st.last_bar == str(panel.index[-1])
+    assert st.pending_orders == []
+    assert len(client.created) == 1  # 恢复后不重复下单
+    assert st.positions.get("BTCUSDT", 0) > 0
+    journal = (tmp_path / "data" / "state" / "live_journal.jsonl").read_text(encoding="utf-8")
+    assert '"recovered": true' in journal
+
+
+def test_partial_fill_does_not_double_count_fees(tmp_path, monkeypatch):
+    cfg = _cfg(tmp_path)
+    panel = _panel()
+    client = FakeClient(panel, partial=True)
+    clock = {"t": 0.0}
+    monkeypatch.setattr("batrader.execution.exchange.time.monotonic", lambda: clock["t"])
+    engine = _engine(cfg, client, monkeyclock=clock)
+    now = _now_after(panel)
+
+    first = engine.step(panel, now=now)
+    assert first.skipped and first.reason == "pending_order"
+    st = engine.load()
+    assert st.pending_orders and st.fees_paid > 0
+    partial_fee = st.fees_paid
+
+    client.release = True
+    second = engine.step(panel, now=now)
+    assert second.processed == 1
+    st = engine.load()
+    assert st.pending_orders == []
+    assert st.fees_paid > partial_fee
+    filled = st.positions.get("BTCUSDT", 0.0)
+    expected_fee = filled * panel["BTCUSDT"].iloc[-1] * 0.001
+    assert st.fees_paid == pytest.approx(expected_fee, rel=1e-6)
+
+
+def test_reconcile_drift_blocks_trading(tmp_path):
+    cfg = _cfg(tmp_path)
+    panel = _panel()
+    client = FakeClient(panel)
+    engine = _engine(cfg, client)
+    st = PaperState(cash=5000.0, capital=10000.0)
+    st.last_bar = str(panel.index[-2])
+    engine.save(st)
+
+    res = engine.step(panel, now=_now_after(panel))
+    assert res.skipped
+    assert res.reason.startswith("reconcile_drift")
+    assert client.created == []
+
+
+def test_sync_adopts_exchange_balance(tmp_path):
+    cfg = _cfg(tmp_path)
+    panel = _panel()
+    client = FakeClient(panel)
+    client.free = {"USDT": 8000.0, "BTC": 0.02}
+    client.total = dict(client.free)
+    engine = _engine(cfg, client)
+    report = engine.sync()
+    assert report["cash"] == pytest.approx(8000.0)
+    assert report["positions"]["BTCUSDT"] == pytest.approx(0.02)
+    assert engine.load().cash == pytest.approx(8000.0)
+
+
+def test_live_stale_data_blocks(tmp_path):
+    cfg = _cfg(tmp_path)
+    panel = _panel()
+    client = FakeClient(panel)
+    engine = _engine(cfg, client)
+    res = engine.step(panel, now=_now_after(panel, hours=20))
+    assert res.skipped
+    assert res.reason.startswith("stale_live_data")
+
+
+def test_unclosed_bar_is_ignored(tmp_path):
+    cfg = _cfg(tmp_path)
+    panel = _panel()
+    client = FakeClient(panel)
+    engine = _engine(cfg, client)
+    now = (panel.index[-1] + pd.Timedelta(hours=1)).to_pydatetime()
+    res = engine.step(panel, now=now)
+    assert res.processed == 1
+    st = engine.load()
+    assert st.last_bar == str(panel.index[-2])
+
+
+def test_live_only_processes_latest_missed_bar(tmp_path):
+    cfg = _cfg(tmp_path)
+    panel = _panel()
+    client = FakeClient(panel)
+    engine = _engine(cfg, client)
+    st = PaperState(cash=10000.0, capital=10000.0)
+    st.last_bar = str(panel.index[-5])
+    engine.save(st)
+
+    res = engine.step(panel, now=_now_after(panel))
+    assert res.processed == 1
+    assert engine.load().last_bar == str(panel.index[-1])
+
+
+def test_dry_run_uses_paper_broker_without_exchange(tmp_path):
+    cfg = _cfg(tmp_path)
+    panel = _panel()
+    engine = LiveEngine(cfg, exchange=None, dry_run=True)
+    res = engine.step(panel, now=_now_after(panel))
+    assert res.processed == 1
+    st = load_state(tmp_path / "data" / "state" / "live_state.dryrun.json")
+    assert st is not None
+    assert st.trades == 1
+    assert st.positions.get("BTCUSDT", 0) > 0
+    assert (tmp_path / "data" / "state" / "live_journal.dryrun.jsonl").exists()
+
+
+def test_kill_switch_blocks_live(tmp_path):
+    cfg = _cfg(tmp_path)
+    panel = _panel()
+    client = FakeClient(panel)
+    engine = _engine(cfg, client)
+    kill = tmp_path / "data" / "state" / "KILL"
+    kill.parent.mkdir(parents=True, exist_ok=True)
+    kill.write_text(json.dumps({"reason": "test"}), encoding="utf-8")
+    res = engine.step(panel, now=_now_after(panel))
+    assert res.skipped and res.reason.startswith("kill_switch")

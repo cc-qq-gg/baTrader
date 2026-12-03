@@ -179,6 +179,50 @@
     {% endif %}
   </div>
 
+  {% if live %}
+  <div class="card" style="margin-bottom:16px">
+    <h2>实盘账户（Binance {{ 'testnet' if cfg.execution.testnet else 'mainnet' }}）</h2>
+    {% if not cfg.execution.testnet %}
+      <div class="issue error" style="margin-bottom:10px">主网实盘：下单使用真实资金</div>
+    {% endif %}
+    <div class="kv">
+      <div><div class="k">权益</div><div class="v">{{ live.equity|num(2) }}</div></div>
+      <div><div class="k">累计收益</div><div class="v {{ 'pos' if live.ret > 0 else 'neg' }}">{{ live.ret|pct(2) }}</div></div>
+      <div><div class="k">现金</div><div class="v">{{ live.cash|num(2) }}</div></div>
+      <div><div class="k">成交笔数</div><div class="v">{{ live.trades }}</div></div>
+      <div><div class="k">手续费</div><div class="v">{{ live.fees|num(2) }}</div></div>
+      <div><div class="k">最后处理 bar</div><div class="v mono">{{ live.last_bar or '—' }}</div></div>
+      <div><div class="k">对账漂移</div><div class="v {{ 'neg' if live.drift_blocked else '' }}">{{ live.drift_pct|num(2) }}%{% if live.drift_blocked %} · 已拦截{% endif %}</div></div>
+      <div><div class="k">待确认订单</div><div class="v">{{ live.pending|length }}</div></div>
+    </div>
+    <div class="small" style="margin-top:10px">
+      持仓：
+      {% if live.positions %}
+        {% for sym, qty in live.positions.items() %}<span class="pill sym">{{ sym }} × {{ '%.6g'|format(qty) }}</span> {% endfor %}
+      {% else %}<span class="pill cash">空仓 / USDT</span>{% endif %}
+      &nbsp; 目标：
+      {% if live.last_target %}{% for s in live.last_target %}<span class="pill sym">{{ s }}</span> {% endfor %}
+      {% else %}<span class="pill cash">USDT 现金</span>{% endif %}
+    </div>
+    {% if live.pending %}
+      <div class="issue warn" style="margin-top:10px">
+        有待确认订单，last_bar 暂不推进；恢复成交后自动继续。请勿手工重复下单。
+      </div>
+      <table style="margin-top:8px">
+        <thead><tr><th>标的</th><th>方向</th><th>数量</th><th>状态</th><th>clientOrderId</th></tr></thead>
+        <tbody>
+          {% for o in live.pending %}
+          <tr><td>{{ o.symbol }}</td><td>{{ o.side }}</td><td class="mono">{{ '%.8g'|format(o.qty) }}</td><td>{{ o.status }}</td><td class="mono">{{ o.client_order_id }}</td></tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    {% endif %}
+    <div class="tiny muted" style="margin-top:8px">
+      状态更新 {{ live.updated_at }}{% if live.drift_ts %} · 最近对账 {{ live.drift_ts }}{% endif %}
+    </div>
+  </div>
+  {% endif %}
+
   {% if has_result %}
   <div class="grid cols-4" style="margin-bottom:16px">
     {% for label, m, cls in [('10bp 主口径', main, 'teal'), ('20bp 压力口径', stress, 'amber')] %}

@@ -48,6 +48,7 @@ class PaperEngine:
         self.state_path = Path(cfg.data.state_dir) / "paper_state.json"
         self.journal_path = Path(cfg.data.state_dir) / "journal.jsonl"
         self.kill_path = Path(cfg.data.state_dir) / "KILL"
+        self.heartbeat_path = Path(cfg.data.state_dir) / "heartbeat.json"
         self.fee_bps = cfg.execution.paper_fee_bps if fee_bps is None else fee_bps
         self.slippage_bps = cfg.execution.paper_slippage_bps if slippage_bps is None else slippage_bps
 

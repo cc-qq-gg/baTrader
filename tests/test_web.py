@@ -90,3 +90,24 @@ def test_dashboard_without_result(tmp_path):
     resp = TestClient(app).get("/")
     assert resp.status_code == 200
     assert "尚无回测结果" in resp.text
+
+
+def test_dashboard_renders_live_state(tmp_path):
+    from batrader.execution.state import PaperState, save_state
+
+    cfg = _cfg(tmp_path)
+    st = PaperState(cash=12.5, capital=10000.0, last_bar="2024-01-01 00:00:00")
+    st.positions = {"BTCUSDT": 0.25}
+    st.last_target = ["BTCUSDT"]
+    st.pending_orders = [{
+        "client_order_id": "bt1234567890", "symbol": "BTCUSDT", "side": "buy",
+        "qty": 0.25, "status": "open", "attempts": 0,
+    }]
+    st.last_reconcile = {"pct": 0.3, "blocked": False, "ts": "2024-01-01T00:00:00"}
+    save_state(cfg.data.state_dir / "live_state.json", st)
+
+    body = TestClient(create_app(cfg)).get("/").text
+    assert "实盘账户" in body
+    assert "bt1234567890" in body
+    assert "待确认订单" in body
+    assert "对账漂移" in body

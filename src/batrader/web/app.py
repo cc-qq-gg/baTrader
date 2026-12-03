@@ -173,18 +173,18 @@ def create_app(cfg: AppConfig | None = None) -> FastAPI:
             r["mom_pct"] = _fmt_pct(r.get("momentum"), 2)
 
         paper = load_state(cfg.data.state_dir / "paper_state.json")
+        last_prices = {}
+        try:
+            from ..data.pipeline import load_panel
+
+            panel = load_panel(cfg)
+            if not panel.empty:
+                last = panel.index[-1]
+                last_prices = {s: float(panel.at[last, s]) for s in panel.columns}
+        except Exception:
+            pass
         paper_view = None
         if paper is not None:
-            last_prices = {}
-            try:
-                from ..data.pipeline import load_panel
-
-                panel = load_panel(cfg)
-                if not panel.empty:
-                    last = panel.index[-1]
-                    last_prices = {s: float(panel.at[last, s]) for s in panel.columns}
-            except Exception:
-                pass
             equity = paper.equity(last_prices) if last_prices else paper.cash
             paper_view = {
                 "capital": paper.capital,
@@ -197,6 +197,28 @@ def create_app(cfg: AppConfig | None = None) -> FastAPI:
                 "last_bar": paper.last_bar,
                 "last_target": paper.last_target,
                 "updated_at": paper.updated_at,
+            }
+
+        live = load_state(cfg.data.state_dir / "live_state.json")
+        live_view = None
+        if live is not None:
+            equity = live.equity(last_prices) if last_prices else live.cash
+            drift = live.last_reconcile or {}
+            live_view = {
+                "capital": live.capital,
+                "equity": equity,
+                "cash": live.cash,
+                "ret": equity / live.capital - 1 if live.capital else 0,
+                "positions": live.positions,
+                "trades": live.trades,
+                "fees": live.fees_paid,
+                "last_bar": live.last_bar,
+                "last_target": live.last_target,
+                "pending": live.pending_orders,
+                "drift_pct": drift.get("pct"),
+                "drift_blocked": drift.get("blocked"),
+                "drift_ts": drift.get("ts"),
+                "updated_at": live.updated_at,
             }
         kill_path = cfg.data.state_dir / "KILL"
         kill = read_json(kill_path, default=None) if kill_path.exists() else None
@@ -220,6 +242,7 @@ def create_app(cfg: AppConfig | None = None) -> FastAPI:
                 "episodes": episodes,
                 "signal": signal,
                 "paper": paper_view,
+                "live": live_view,
                 "kill": kill,
                 "heartbeat": heartbeat,
                 "now": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),

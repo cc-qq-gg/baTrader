@@ -16,7 +16,7 @@ def _now() -> str:
 
 def run_loop(engine: PaperEngine, audit: AuditLog, *, poll_seconds: int = 300,
              max_iterations: int | None = None) -> int:
-    heartbeat = Path(engine.cfg.data.state_dir) / "heartbeat.json"
+    heartbeat = Path(getattr(engine, "heartbeat_path", Path(engine.cfg.data.state_dir) / "heartbeat.json"))
     heartbeat.parent.mkdir(parents=True, exist_ok=True)
     audit.event("scheduler", "start", poll_seconds=poll_seconds, mode=engine.cfg.execution.mode)
 
@@ -26,7 +26,9 @@ def run_loop(engine: PaperEngine, audit: AuditLog, *, poll_seconds: int = 300,
         started = time.time()
         try:
             res = engine.step()
-            status = "error" if res.reason and res.reason.startswith(("stale_data", "no_data")) else "ok"
+            status = "error" if res.reason and res.reason.startswith(
+                ("stale_data", "stale_live_data", "no_data", "reconcile_drift", "exchange_")
+            ) else "ok"
             audit.event("scheduler", "tick", **res.to_dict(), elapsed=round(time.time() - started, 3))
         except Exception as exc:  # 调度器不能因单次异常退出
             status = "exception"

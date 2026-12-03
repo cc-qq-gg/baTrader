@@ -77,10 +77,23 @@ class ExecutionConfig:
     paper_slippage_bps: float = 0.0
     catchup_limit: int = 2000
     poll_seconds: int = 300
+    live_max_staleness_hours: float = 9.0
+    live_order_timeout_seconds: int = 45
+    live_order_poll_seconds: float = 2.0
+    live_max_retries: int = 3
+    live_reconcile_tolerance_pct: float = 1.0
+    live_min_rebalance_notional: float = 5.0
+    live_fee_buffer: float = 0.002
 
     def __post_init__(self) -> None:
         if self.mode not in ("paper", "live"):
             raise ConfigError(f"execution.mode 只能是 paper/live，当前 {self.mode}")
+        if self.live_order_timeout_seconds <= 0 or self.live_order_poll_seconds <= 0:
+            raise ConfigError("execution.live_order_timeout_seconds / live_order_poll_seconds 必须为正")
+        if self.live_max_retries < 1:
+            raise ConfigError("execution.live_max_retries 至少为 1")
+        if not 0 <= self.live_fee_buffer < 0.05:
+            raise ConfigError("execution.live_fee_buffer 应在 [0, 0.05) 内")
 
 
 @dataclass(frozen=True)
@@ -171,6 +184,13 @@ def load_config(path: str | Path | None = None) -> AppConfig:
             paper_slippage_bps=float(ex.get("paper_slippage_bps", 0.0)),
             catchup_limit=int(ex.get("catchup_limit", 2000)),
             poll_seconds=int(ex.get("poll_seconds", 300)),
+            live_max_staleness_hours=float(ex.get("live_max_staleness_hours", 9.0)),
+            live_order_timeout_seconds=int(ex.get("live_order_timeout_seconds", 45)),
+            live_order_poll_seconds=float(ex.get("live_order_poll_seconds", 2.0)),
+            live_max_retries=int(ex.get("live_max_retries", 3)),
+            live_reconcile_tolerance_pct=float(ex.get("live_reconcile_tolerance_pct", 1.0)),
+            live_min_rebalance_notional=float(ex.get("live_min_rebalance_notional", 5.0)),
+            live_fee_buffer=float(ex.get("live_fee_buffer", 0.002)),
         ),
         web=WebConfig(host=wb.get("host", "127.0.0.1"), port=int(wb.get("port", 8770))),
         logging=LoggingConfig(dir=root / lg.get("dir", "logs"), level=lg.get("level", "INFO")),

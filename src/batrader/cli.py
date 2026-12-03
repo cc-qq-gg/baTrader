@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -13,6 +14,8 @@ import pandas as pd
 from .config import ConfigError, has_binance_credentials, load_config, load_secrets
 from .data.pipeline import data_status, fetch_all, load_panel, validate_all
 from .execution.engine import PaperEngine
+from .execution.exchange import BinanceExchange, ExchangeError
+from .execution.live import LiveEngine
 from .execution.scheduler import run_loop
 from .logging_setup import AuditLog, setup_app_logger
 from .strategy.backtest import run_and_save
@@ -143,6 +146,80 @@ def cmd_paper(args) -> int:
     return 0
 
 
+def cmd_live(args) -> int:
+    cfg, logger, audit = _ctx(args)
+    secrets = load_secrets()
+    testnet = False if args.mainnet else cfg.execution.testnet
+    if not testnet and os.environ.get("BATRADER_ALLOW_MAINNET") != "1":
+        raise ConfigError("主网实盘需设置 BATRADER_ALLOW_MAINNET=1 显式确认")
+    if not args.dry_run and not has_binance_credentials(secrets):
+        raise ConfigError("未配置 Binance 密钥：复制 config/secrets.example.toml 为 config/secrets.toml 后填入")
+    if args.dry_run and (args.sync or args.reconcile):
+        raise ConfigError("dry-run 不访问账户，--sync/--reconcile 需要真实密钥")
+
+    exchange = BinanceExchange(cfg, secrets, audit, testnet=testnet, dry_run=args.dry_run)
+    engine = LiveEngine(cfg, exchange, audit, dry_run=args.dry_run)
+
+    if args.reset:
+        engine.reset()
+        print("已删除本地实盘状态；交易所仓位不变，下次运行会从余额重建（--dry-run 引用纸面状态）")
+        if not (args.sync or args.reconcile or args.loop):
+            return 0
+
+    if args.sync:
+        try:
+            report = engine.sync()
+        except ExchangeError as exc:
+            print(f"同步失败: {exc}", file=sys.stderr)
+            return 1
+        print(f"已同步交易所余额：现金 {report['cash']:,.2f} USDT，权益 {report['equity']:,.2f}")
+        print(f"持仓：{report['positions'] or '空仓'}")
+        return 0
+
+    if args.reconcile:
+        try:
+            report = engine.reconcile()
+        except ExchangeError as exc:
+            print(f"对账失败: {exc}", file=sys.stderr)
+            return 1
+        print(json.dumps(report, ensure_ascii=False, indent=2, default=str))
+        if report.get("blocked"):
+            print("对账漂移超限：已阻止交易；核对后可用 live --sync 采纳交易所余额", file=sys.stderr)
+            return 1
+        return 0
+
+    if args.loop:
+        poll = args.poll if args.poll else cfg.execution.poll_seconds
+        run_loop(engine, audit, poll_seconds=poll, max_iterations=args.iterations)
+        return 0
+
+    res = engine.step()
+    if res.skipped:
+        print(f"跳过：{res.reason}")
+    else:
+        print(f"处理 {res.processed} 根 bar，成交 {len(res.fills)} 笔")
+    for f in res.fills:
+        print(f"  {f['side']:<4} {f['symbol']:<9} qty={f['qty']:.8f} px={f['price']:.6g} "
+              f"notional={f['notional']:,.2f} fee={f['fee']:.4f}")
+
+    st = engine.load()
+    if st is not None:
+        print(f"账户：现金 {st.cash:,.2f} USDT，持仓 {st.positions or '空仓'}，"
+              f"成交 {st.trades} 笔，手续费 {st.fees_paid:,.2f}，待确认 {len(st.pending_orders)} 单")
+        print(f"last_bar={st.last_bar}  对账={st.last_reconcile or '—'}")
+    return 0
+
+
+def cmd_live_state(args) -> int:
+    cfg = load_config(args.config)
+    st = LiveEngine(cfg).load()
+    if st is None:
+        print("尚无实盘状态，先运行 batrader live --once")
+        return 1
+    print(json.dumps(st.to_dict(), ensure_ascii=False, indent=2, default=str))
+    return 0
+
+
 def cmd_state(args) -> int:
     cfg = load_config(args.config)
     st = PaperEngine(cfg).load()
@@ -194,7 +271,11 @@ def cmd_doctor(args) -> int:
     print(f"项目根目录 {cfg.root}")
     print(f"策略       {cfg.strategy.name}  {cfg.strategy.universe} {cfg.strategy.interval} n={cfg.strategy.n}")
     print(f"执行模式   {cfg.execution.mode}  testnet={cfg.execution.testnet}")
-    print(f"Binance 密钥 {'已配置' if has_binance_credentials(secrets) else '未配置（L1 回测不需要）'}")
+    print(f"实盘保护   时效 {cfg.execution.live_max_staleness_hours}h  "
+          f"对账容差 {cfg.execution.live_reconcile_tolerance_pct}%  "
+          f"订单超时 {cfg.execution.live_order_timeout_seconds}s  "
+          f"重试 {cfg.execution.live_max_retries} 次")
+    print(f"Binance 密钥 {'已配置' if has_binance_credentials(secrets) else '未配置（回测/纸面不需要；实盘需 config/secrets.toml）'}")
     print(f"代理       {cfg.execution.proxy or '未设置'}")
     for sym in cfg.strategy.universe:
         p = cfg.data.klines_path(sym)
@@ -239,6 +320,21 @@ def build_parser() -> argparse.ArgumentParser:
 
     stt = sub.add_parser("state", help="查看纸面账户状态")
     stt.set_defaults(func=cmd_state)
+
+    lv = sub.add_parser("live", help="Binance 实盘执行（默认 testnet；--dry-run 用纸面撮合）")
+    lv.add_argument("--once", action="store_true", help="只处理一次（默认）")
+    lv.add_argument("--loop", action="store_true", help="持续轮询执行")
+    lv.add_argument("--dry-run", action="store_true", help="不连交易账户，用 ccxt 行情 + 纸面撮合")
+    lv.add_argument("--mainnet", action="store_true", help="切到主网（需 BATRADER_ALLOW_MAINNET=1）")
+    lv.add_argument("--reset", action="store_true", help="删除本地实盘状态（不动交易所仓位）")
+    lv.add_argument("--sync", action="store_true", help="采纳交易所余额到本地状态")
+    lv.add_argument("--reconcile", action="store_true", help="只对账，不下单")
+    lv.add_argument("--poll", type=int, default=0, help="轮询秒数，默认取配置")
+    lv.add_argument("--iterations", type=int, default=None, help="循环次数上限（调试用）")
+    lv.set_defaults(func=cmd_live)
+
+    lst = sub.add_parser("live-state", help="查看实盘状态")
+    lst.set_defaults(func=cmd_live_state)
 
     k = sub.add_parser("kill", help="启用 kill switch（拒绝新开仓/调仓）")
     k.add_argument("--reason", default="manual", help="停机原因")

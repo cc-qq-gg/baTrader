@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
-STATE_VERSION = 1
+STATE_VERSION = 2
 
 
 def _now() -> str:
@@ -25,6 +25,8 @@ class PaperState:
     fees_paid: float = 0.0
     equity_curve: list[dict] = field(default_factory=list)
     capital: float = 0.0
+    pending_orders: list[dict] = field(default_factory=list)
+    last_reconcile: dict | None = None
     updated_at: str = field(default_factory=_now)
     version: int = STATE_VERSION
 
@@ -60,6 +62,8 @@ class PaperState:
             "trades": self.trades,
             "fees_paid": self.fees_paid,
             "equity_curve": self.equity_curve,
+            "pending_orders": self.pending_orders,
+            "last_reconcile": self.last_reconcile,
             "updated_at": self.updated_at,
         }
 
@@ -74,6 +78,8 @@ class PaperState:
             fees_paid=float(d.get("fees_paid", 0.0)),
             equity_curve=list(d.get("equity_curve") or []),
             capital=float(d.get("capital", 0.0)),
+            pending_orders=list(d.get("pending_orders") or []),
+            last_reconcile=d.get("last_reconcile"),
             updated_at=d.get("updated_at") or _now(),
             version=int(d.get("version", STATE_VERSION)),
         )
