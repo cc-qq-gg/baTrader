@@ -147,6 +147,38 @@
     </div>
   </div>
 
+  <div class="card" style="margin-bottom:16px">
+    <h2>纸面账户（{{ cfg.execution.mode }}）</h2>
+    {% if kill %}
+      <div class="issue error" style="margin-bottom:10px">KILL 已启用 · {{ kill.reason }} · {{ kill.ts }}</div>
+    {% endif %}
+    {% if paper %}
+      <div class="kv">
+        <div><div class="k">权益</div><div class="v">{{ paper.equity|num(2) }}</div></div>
+        <div><div class="k">累计收益</div><div class="v {{ 'pos' if paper.ret > 0 else 'neg' }}">{{ paper.ret|pct(2) }}</div></div>
+        <div><div class="k">现金</div><div class="v">{{ paper.cash|num(2) }}</div></div>
+        <div><div class="k">成交笔数</div><div class="v">{{ paper.trades }}</div></div>
+        <div><div class="k">手续费</div><div class="v">{{ paper.fees|num(2) }}</div></div>
+        <div><div class="k">最后处理 bar</div><div class="v mono">{{ paper.last_bar or '—' }}</div></div>
+      </div>
+      <div class="small" style="margin-top:10px">
+        持仓：
+        {% if paper.positions %}
+          {% for sym, qty in paper.positions.items() %}<span class="pill sym">{{ sym }} × {{ '%.6g'|format(qty) }}</span> {% endfor %}
+        {% else %}<span class="pill cash">空仓 / USDT</span>{% endif %}
+        &nbsp; 目标：
+        {% if paper.last_target %}{% for s in paper.last_target %}<span class="pill sym">{{ s }}</span> {% endfor %}
+        {% else %}<span class="pill cash">USDT 现金</span>{% endif %}
+      </div>
+      <div class="tiny muted" style="margin-top:8px">
+        状态更新 {{ paper.updated_at }}
+        {% if heartbeat %} · 调度心跳 {{ heartbeat.ts }}（第 {{ heartbeat.iteration }} 次，{{ heartbeat.status }}）{% endif %}
+      </div>
+    {% else %}
+      <p class="muted small">尚无纸面账户。运行 <code>uv run batrader paper --once</code> 初始化（只从最新一根 bar 开始），或 <code>uv run batrader paper --replay</code> 全量回放对拍。</p>
+    {% endif %}
+  </div>
+
   {% if has_result %}
   <div class="grid cols-4" style="margin-bottom:16px">
     {% for label, m, cls in [('10bp 主口径', main, 'teal'), ('20bp 压力口径', stress, 'amber')] %}

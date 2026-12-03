@@ -1,0 +1,224 @@
+"""纸面执行引擎：按 bar 推进，幂等、可回放、带停机和陈旧数据保护。"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+
+import pandas as pd
+
+from ..config import AppConfig
+from ..data.pipeline import load_panel
+from ..logging_setup import AuditLog
+from ..strategy.momentum import compute_momentum, compute_weights
+from .broker import Fill, PaperBroker
+from .state import PaperState, append_journal, load_state, save_state
+
+
+@dataclass
+class StepResult:
+    processed: int = 0
+    fills: list[dict] = field(default_factory=list)
+    equity: float | None = None
+    skipped: bool = False
+    reason: str | None = None
+
+    def to_dict(self) -> dict:
+        return {
+            "processed": self.processed,
+            "fills": len(self.fills),
+            "equity": self.equity,
+            "skipped": self.skipped,
+            "reason": self.reason,
+        }
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+class PaperEngine:
+    def __init__(self, cfg: AppConfig, audit: AuditLog | None = None, *, fee_bps: float | None = None,
+                 slippage_bps: float | None = None):
+        self.cfg = cfg
+        self.audit = audit
+        self.state_path = Path(cfg.data.state_dir) / "paper_state.json"
+        self.journal_path = Path(cfg.data.state_dir) / "journal.jsonl"
+        self.kill_path = Path(cfg.data.state_dir) / "KILL"
+        self.fee_bps = cfg.execution.paper_fee_bps if fee_bps is None else fee_bps
+        self.slippage_bps = cfg.execution.paper_slippage_bps if slippage_bps is None else slippage_bps
+
+    # ---------- state ----------
+
+    def load(self) -> PaperState | None:
+        return load_state(self.state_path)
+
+    def save(self, st: PaperState) -> None:
+        save_state(self.state_path, st)
+
+    def reset(self) -> PaperState:
+        st = PaperState(cash=self.cfg.execution.paper_capital, capital=self.cfg.execution.paper_capital)
+        self.save(st)
+        if self.audit:
+            self.audit.event("execution", "reset", capital=st.cash)
+        return st
+
+    def is_killed(self) -> tuple[bool, str | None]:
+        if self.kill_path.exists():
+            try:
+                return True, json.loads(self.kill_path.read_text(encoding="utf-8")).get("reason", "kill")
+            except (json.JSONDecodeError, OSError):
+                return True, "kill"
+        return False, None
+
+    # ---------- core ----------
+
+    def step(self, panel: pd.DataFrame | None = None, *, now: datetime | None = None,
+             bootstrap: str = "latest", check_staleness: bool = True,
+             limit_pending: bool = True) -> StepResult:
+        """处理 last_bar 之后的新 bar。bootstrap=latest 表示首次启动只处理最新一根。"""
+        killed, reason = self.is_killed()
+        if killed:
+            self._audit("execution", "skip", reason="kill_switch", detail=reason)
+            return StepResult(skipped=True, reason=f"kill_switch:{reason}")
+
+        panel = panel if panel is not None else load_panel(self.cfg)
+        if panel.empty:
+            return StepResult(skipped=True, reason="no_data")
+        panel = panel.sort_index()
+
+        last_bar = panel.index[-1]
+        if check_staleness:
+            age_h = (_now() - last_bar.to_pydatetime()).total_seconds() / 3600
+            if age_h > self.cfg.data.max_staleness_hours:
+                self._audit("execution", "skip", reason="stale_data", last_bar=str(last_bar), age_hours=round(age_h, 2))
+                return StepResult(skipped=True, reason=f"stale_data:{age_h:.1f}h")
+
+        st = self.load()
+        fresh = st is None
+        if st is None:
+            st = PaperState(cash=self.cfg.execution.paper_capital, capital=self.cfg.execution.paper_capital)
+        if st.last_bar is None and bootstrap == "latest":
+            # 首次启动 / 刚 reset：只从最新一根开始，不回放历史
+            if len(panel) > 1:
+                st.last_bar = str(panel.index[-2])
+            self.save(st)
+            self._audit("execution", "bootstrap", capital=st.cash, last_bar=st.last_bar, fresh=fresh)
+        elif fresh:
+            self.save(st)
+            self._audit("execution", "bootstrap", capital=st.cash, last_bar=st.last_bar, fresh=fresh)
+
+        momentum = compute_momentum(panel, self.cfg.strategy.n)
+        weights = compute_weights(
+            momentum, top_k=self.cfg.strategy.top_k, entry=self.cfg.strategy.entry, exit=self.cfg.strategy.exit
+        )
+
+        last_ts = pd.Timestamp(st.last_bar) if st.last_bar else None
+        pending = weights.index if last_ts is None else weights.index[weights.index > last_ts]
+        if limit_pending and len(pending) > self.cfg.execution.catchup_limit:
+            self._audit(
+                "execution", "catchup_trim", pending=int(len(pending)), limit=self.cfg.execution.catchup_limit
+            )
+            pending = pending[-self.cfg.execution.catchup_limit:]
+
+        if len(pending) == 0:
+            return StepResult(processed=0, equity=st.equity(self._prices(panel, panel.index[-1])))
+
+        broker = PaperBroker(st.cash, self.fee_bps, self.slippage_bps)
+        broker.positions = dict(st.positions)
+        result = StepResult()
+        prices: dict[str, float] = {}
+
+        for bar in pending:
+            prices = {s: float(panel.at[bar, s]) for s in panel.columns if pd.notna(panel.at[bar, s])}
+            row = weights.loc[bar]
+            target = {s: float(w) for s, w in row.items() if w > 0 and s in prices}
+            target_set = sorted(target)
+            changed = target_set != sorted(st.last_target)
+
+            if changed:
+                self._audit(
+                    "signal", "bar_decision", bar=str(bar), target=target_set or ["USDT"],
+                    previous=sorted(st.last_target),
+                    momentum={s: round(float(momentum.at[bar, s]), 6) for s in target if pd.notna(momentum.at[bar, s])},
+                )
+
+            if target_set or st.positions:
+                fills = broker.rebalance(target, prices)
+                self._apply_fills(st, fills, bar, broker.equity(prices))
+                result.fills.extend(f.to_dict() for f in fills)
+
+            st.last_bar = str(bar)
+            st.last_target = target_set
+            st.cash = broker.cash
+            st.positions = dict(broker.positions)
+            eq = broker.equity(prices)
+            _push_equity(st, str(bar), eq)
+            save_state(self.state_path, st)
+            result.processed += 1
+
+        result.equity = broker.equity(prices) if prices else st.equity(self._prices(panel, panel.index[-1]))
+        self._reconcile(st, broker, prices)
+        return result
+
+    def replay(self, panel: pd.DataFrame | None = None, *, now: datetime | None = None) -> StepResult:
+        """从第一根 bar 全量回放（会重置纸面账户），用于与回测对拍。"""
+        self.reset()
+        st = self.load()
+        assert st is not None
+        st.last_bar = None
+        self.save(st)
+        return self.step(panel, now=now, bootstrap="first", check_staleness=False, limit_pending=False)
+
+    # ---------- helpers ----------
+
+    def _prices(self, panel: pd.DataFrame, bar) -> dict[str, float]:
+        return {s: float(panel.at[bar, s]) for s in panel.columns if pd.notna(panel.at[bar, s])}
+
+    def _apply_fills(self, st: PaperState, fills: list[Fill], bar, equity_after: float) -> None:
+        for f in fills:
+            rec = {
+                "bar": str(bar),
+                "order_id": _order_id(bar, f),
+                **f.to_dict(),
+                "equity_after": round(equity_after, 6),
+            }
+            append_journal(self.journal_path, rec)
+            st.trades += 1
+            st.fees_paid += f.fee
+            self._audit("order", "fill", **rec)
+
+    def _reconcile(self, st: PaperState, broker: PaperBroker, prices: dict[str, float]) -> None:
+        persisted = st.equity(prices) if prices else None
+        live = broker.equity(prices) if prices else None
+        drift = None
+        if persisted is not None and live is not None:
+            drift = abs(persisted - live)
+        ok = st.cash >= -1e-6 and all(q >= 0 for q in st.positions.values()) and (drift is None or drift < 1e-6)
+        self._audit(
+            "reconcile",
+            "ok" if ok else "drift",
+            cash=round(st.cash, 6),
+            positions={k: round(v, 10) for k, v in st.positions.items()},
+            equity=round(live, 6) if live is not None else None,
+            drift=drift,
+            last_bar=st.last_bar,
+        )
+
+    def _audit(self, stage: str, event: str, **payload) -> None:
+        if self.audit:
+            self.audit.event(stage, event, **payload)
+
+
+def _order_id(bar, f: Fill) -> str:
+    raw = f"{bar}|{f.symbol}|{f.side}|{f.qty:.12f}|{f.price:.8f}"
+    return hashlib.sha1(raw.encode()).hexdigest()[:16]
+
+
+def _push_equity(st: PaperState, bar: str, equity: float) -> None:
+    st.equity_curve.append({"t": bar, "v": round(equity, 6)})
+    if len(st.equity_curve) > 5000:
+        st.equity_curve = st.equity_curve[::2]

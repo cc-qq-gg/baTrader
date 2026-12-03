@@ -5,9 +5,15 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+import pandas as pd
 
 from .config import ConfigError, has_binance_credentials, load_config, load_secrets
 from .data.pipeline import data_status, fetch_all, load_panel, validate_all
+from .execution.engine import PaperEngine
+from .execution.scheduler import run_loop
 from .logging_setup import AuditLog, setup_app_logger
 from .strategy.backtest import run_and_save
 from .strategy.momentum import compute_momentum, compute_weights, momentum_snapshot
@@ -94,6 +100,84 @@ def cmd_signal(args) -> int:
     return 0
 
 
+def cmd_paper(args) -> int:
+    cfg, logger, audit = _ctx(args)
+    engine = PaperEngine(cfg, audit)
+
+    if args.reset:
+        engine.reset()
+
+    if args.replay:
+        panel = load_panel(cfg)
+        res = engine.replay(panel)
+        print(f"回放完成：处理 {res.processed} 根 bar，成交 {len(res.fills)} 笔，权益 {res.equity:,.2f}")
+    elif args.loop:
+        poll = args.poll if args.poll else cfg.execution.poll_seconds
+        run_loop(engine, audit, poll_seconds=poll, max_iterations=args.iterations)
+        return 0
+    else:
+        res = engine.step()
+        if res.skipped:
+            print(f"跳过：{res.reason}")
+        else:
+            print(f"处理 {res.processed} 根 bar，成交 {len(res.fills)} 笔")
+        for f in res.fills:
+            print(f"  {f['side']:<4} {f['symbol']:<9} qty={f['qty']:.8f} px={f['price']:.6g} "
+                  f"notional={f['notional']:,.2f} fee={f['fee']:.4f}")
+
+    st = engine.load()
+    if st is not None:
+        prices = {}
+        try:
+            panel = load_panel(cfg)
+            if not panel.empty:
+                last = panel.index[-1]
+                prices = {s: float(panel.at[last, s]) for s in panel.columns if not pd.isna(panel.at[last, s])}
+        except Exception:
+            pass
+        equity = st.equity(prices) if prices else st.cash
+        ret = equity / st.capital - 1 if st.capital else 0.0
+        print(f"账户：现金 {st.cash:,.2f} USDT，权益 {equity:,.2f}（{ret*100:+.2f}%），"
+              f"成交 {st.trades} 笔，手续费 {st.fees_paid:,.2f}")
+        print(f"持仓：{st.positions or '空仓'}  last_bar={st.last_bar}")
+    return 0
+
+
+def cmd_state(args) -> int:
+    cfg = load_config(args.config)
+    st = PaperEngine(cfg).load()
+    if st is None:
+        print("尚无纸面账户，先运行 batrader paper")
+        return 1
+    print(json.dumps(st.to_dict(), ensure_ascii=False, indent=2, default=str))
+    return 0
+
+
+def cmd_kill(args) -> int:
+    cfg = load_config(args.config)
+    path = Path(cfg.data.state_dir) / "KILL"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "reason": args.reason,
+        "ts": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "by": "cli",
+    }
+    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    print(f"已写入 kill switch：{path}\n原因：{args.reason}")
+    return 0
+
+
+def cmd_resume(args) -> int:
+    cfg = load_config(args.config)
+    path = Path(cfg.data.state_dir) / "KILL"
+    if not path.exists():
+        print("kill switch 未启用")
+        return 0
+    path.unlink()
+    print(f"已移除 {path}")
+    return 0
+
+
 def cmd_serve(args) -> int:
     from .web.app import serve
 
@@ -144,6 +228,25 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("signal", help="打印当前信号")
     s.set_defaults(func=cmd_signal)
 
+    pa = sub.add_parser("paper", help="纸面执行（单次/循环/全量回放）")
+    pa.add_argument("--once", action="store_true", help="只处理一次（默认）")
+    pa.add_argument("--loop", action="store_true", help="持续轮询执行")
+    pa.add_argument("--replay", action="store_true", help="重置账户并从第一根 bar 全量回放")
+    pa.add_argument("--reset", action="store_true", help="先重置纸面账户")
+    pa.add_argument("--poll", type=int, default=0, help="轮询秒数，默认取配置")
+    pa.add_argument("--iterations", type=int, default=None, help="循环次数上限（调试用）")
+    pa.set_defaults(func=cmd_paper)
+
+    stt = sub.add_parser("state", help="查看纸面账户状态")
+    stt.set_defaults(func=cmd_state)
+
+    k = sub.add_parser("kill", help="启用 kill switch（拒绝新开仓/调仓）")
+    k.add_argument("--reason", default="manual", help="停机原因")
+    k.set_defaults(func=cmd_kill)
+
+    r = sub.add_parser("resume", help="移除 kill switch")
+    r.set_defaults(func=cmd_resume)
+
     srv = sub.add_parser("serve", help="启动本地看板")
     srv.set_defaults(func=cmd_serve)
 
@@ -163,6 +266,8 @@ def main(argv=None) -> int:
     except ConfigError as exc:
         print(f"配置错误: {exc}", file=sys.stderr)
         return 2
+    except BrokenPipeError:
+        return 0
 
 
 if __name__ == "__main__":

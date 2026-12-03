@@ -34,6 +34,10 @@ quote_currency = "USDT"
 paper_capital = 10000.0     # 纸面账户初始 USDT
 max_slippage_bps = 30       # 实盘保护：成交价偏离信号价超过该值则告警/拒单
 order_type = "market"
+paper_fee_bps = 10.0        # 纸面撮合单边手续费
+paper_slippage_bps = 0.0    # 纸面滑点；0 时纸面净值应与 10bp 回测一致
+catchup_limit = 2000        # 单次最多补处理的 bar 数，防止长时间停机后一次性刷单
+poll_seconds = 300          # 调度轮询间隔；step 幂等，重复轮询不会重复成交
 
 [web]
 host = "127.0.0.1"

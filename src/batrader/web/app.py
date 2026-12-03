@@ -13,6 +13,7 @@ from fastapi.templating import Jinja2Templates
 from ..config import AppConfig, load_config
 from ..data.pipeline import data_status
 from ..data.store import read_json
+from ..execution.state import load_state
 from ..logging_setup import tail_audit
 
 TEMPLATE_DIR = Path(__file__).parent / "templates"
@@ -171,6 +172,36 @@ def create_app(cfg: AppConfig | None = None) -> FastAPI:
         for r in signal.get("rows", []):
             r["mom_pct"] = _fmt_pct(r.get("momentum"), 2)
 
+        paper = load_state(cfg.data.state_dir / "paper_state.json")
+        paper_view = None
+        if paper is not None:
+            last_prices = {}
+            try:
+                from ..data.pipeline import load_panel
+
+                panel = load_panel(cfg)
+                if not panel.empty:
+                    last = panel.index[-1]
+                    last_prices = {s: float(panel.at[last, s]) for s in panel.columns}
+            except Exception:
+                pass
+            equity = paper.equity(last_prices) if last_prices else paper.cash
+            paper_view = {
+                "capital": paper.capital,
+                "equity": equity,
+                "cash": paper.cash,
+                "ret": equity / paper.capital - 1 if paper.capital else 0,
+                "positions": paper.positions,
+                "trades": paper.trades,
+                "fees": paper.fees_paid,
+                "last_bar": paper.last_bar,
+                "last_target": paper.last_target,
+                "updated_at": paper.updated_at,
+            }
+        kill_path = cfg.data.state_dir / "KILL"
+        kill = read_json(kill_path, default=None) if kill_path.exists() else None
+        heartbeat = read_json(cfg.data.state_dir / "heartbeat.json", default=None)
+
         return templates.TemplateResponse(
             request,
             "index.html",
@@ -188,6 +219,9 @@ def create_app(cfg: AppConfig | None = None) -> FastAPI:
                 "audit": audit,
                 "episodes": episodes,
                 "signal": signal,
+                "paper": paper_view,
+                "kill": kill,
+                "heartbeat": heartbeat,
                 "now": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
             },
         )

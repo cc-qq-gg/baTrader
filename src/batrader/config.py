@@ -73,6 +73,10 @@ class ExecutionConfig:
     paper_capital: float
     max_slippage_bps: int
     order_type: str
+    paper_fee_bps: float = 10.0
+    paper_slippage_bps: float = 0.0
+    catchup_limit: int = 2000
+    poll_seconds: int = 300
 
     def __post_init__(self) -> None:
         if self.mode not in ("paper", "live"):
@@ -163,6 +167,10 @@ def load_config(path: str | Path | None = None) -> AppConfig:
             paper_capital=float(ex.get("paper_capital", 10000.0)),
             max_slippage_bps=int(ex.get("max_slippage_bps", 30)),
             order_type=ex.get("order_type", "market"),
+            paper_fee_bps=float(ex.get("paper_fee_bps", 10.0)),
+            paper_slippage_bps=float(ex.get("paper_slippage_bps", 0.0)),
+            catchup_limit=int(ex.get("catchup_limit", 2000)),
+            poll_seconds=int(ex.get("poll_seconds", 300)),
         ),
         web=WebConfig(host=wb.get("host", "127.0.0.1"), port=int(wb.get("port", 8770))),
         logging=LoggingConfig(dir=root / lg.get("dir", "logs"), level=lg.get("level", "INFO")),
