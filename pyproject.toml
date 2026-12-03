@@ -1,0 +1,35 @@
+[project]
+name = "batrader"
+version = "0.1.0"
+description = "Binance 动量轮动策略自动化执行系统（建仓/回测/实盘）"
+readme = "README.md"
+authors = [
+    { name = "chenqian" }
+]
+requires-python = ">=3.12"
+dependencies = [
+    "ccxt>=4.5.95",
+    "fastapi>=0.165.0",
+    "jinja2>=3.1.6",
+    "numpy>=2.5.5",
+    "pandas>=3.1.2",
+    "uvicorn>=0.55.0",
+]
+
+[project.scripts]
+batrader = "batrader.cli:main"
+
+[build-system]
+requires = ["uv_build>=0.13.6,<0.14.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "httpx>=0.29.0",
+    "pytest>=9.2.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+addopts = "-q"

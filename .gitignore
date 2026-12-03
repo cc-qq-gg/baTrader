@@ -1,0 +1,20 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+
+# Virtual environments
+.venv
+
+# Secrets (user-provided, never commit)
+config/secrets.toml
+
+# Runtime data and logs
+data/
+logs/
+
+# Tooling
+.pytest_cache/

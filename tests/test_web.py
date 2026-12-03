@@ -1,0 +1,92 @@
+from __future__ import annotations
+
+import numpy as np
+import pandas as pd
+from fastapi.testclient import TestClient
+
+from batrader.config import load_config
+from batrader.strategy.backtest import run_and_save
+from batrader.web.app import build_chart_svg, create_app
+
+TOML = """
+[strategy]
+name = "demo"
+universe = ["BTCUSDT", "ETHUSDT"]
+interval = "4h"
+momentum = "px_ma"
+n = 20
+entry = 0.03
+exit = 0.0
+top_k = 1
+cost_bps = 10.0
+cost_bps_stress = 20.0
+start = "2020-01-01"
+oos_start = "2020-02-01"
+
+[data]
+raw_dir = "data/raw"
+klines_dir = "data/klines"
+manifest_dir = "data/manifests"
+backtest_dir = "data/backtest"
+state_dir = "data/state"
+
+[execution]
+mode = "paper"
+
+[web]
+host = "127.0.0.1"
+port = 8779
+
+[logging]
+dir = "logs"
+"""
+
+
+def _cfg(tmp_path):
+    (tmp_path / "config").mkdir()
+    p = tmp_path / "config" / "strategy.toml"
+    p.write_text(TOML, encoding="utf-8")
+    return load_config(p)
+
+
+def _panel() -> pd.DataFrame:
+    idx = pd.date_range("2020-01-01", periods=400, freq="4h")
+    t = np.arange(len(idx))
+    a = 100 * np.exp(0.001 * t + 0.05 * np.sin(t / 7))
+    b = 100 * np.exp(0.0006 * t + 0.05 * np.cos(t / 11))
+    return pd.DataFrame({"BTCUSDT": a, "ETHUSDT": b}, index=idx)
+
+
+def test_chart_svg_renders():
+    pts = [{"t": "2020-01-01", "v": 1.0}, {"t": "2021-01-01", "v": 10.0}]
+    svg = build_chart_svg(pts, pts)
+    assert svg.startswith("<svg")
+    assert "polyline" in svg
+
+
+def test_chart_svg_empty():
+    assert "暂无净值数据" in build_chart_svg([], [])
+
+
+def test_dashboard_renders_with_result(tmp_path):
+    cfg = _cfg(tmp_path)
+    panel = _panel()
+    run_and_save(cfg, panel)
+    app = create_app(cfg)
+    client = TestClient(app)
+    resp = client.get("/")
+    assert resp.status_code == 200
+    body = resp.text
+    assert "demo" in body
+    assert "净值曲线" in body
+    assert "10bp" in body and "20bp" in body
+    assert client.get("/api/health").json()["ok"] is True
+    assert "main" in client.get("/api/result").json()
+
+
+def test_dashboard_without_result(tmp_path):
+    cfg = _cfg(tmp_path)
+    app = create_app(cfg)
+    resp = TestClient(app).get("/")
+    assert resp.status_code == 200
+    assert "尚无回测结果" in resp.text

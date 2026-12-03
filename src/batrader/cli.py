@@ -1,0 +1,169 @@
+"""命令行入口：fetch / validate / backtest / signal / serve / doctor / status。"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+
+from .config import ConfigError, has_binance_credentials, load_config, load_secrets
+from .data.pipeline import data_status, fetch_all, load_panel, validate_all
+from .logging_setup import AuditLog, setup_app_logger
+from .strategy.backtest import run_and_save
+from .strategy.momentum import compute_momentum, compute_weights, momentum_snapshot
+
+
+def _ctx(args):
+    cfg = load_config(args.config)
+    logger = setup_app_logger(cfg.logging.dir, cfg.logging.level)
+    audit = AuditLog(cfg.logging.dir, echo=logger)
+    return cfg, logger, audit
+
+
+def cmd_fetch(args) -> int:
+    cfg, logger, audit = _ctx(args)
+    symbols = [s.strip().upper() for s in args.symbols.split(",")] if args.symbols else None
+    logger.info("抓取 %s %s，全量=%s", cfg.strategy.universe, cfg.strategy.interval, args.full)
+    report = fetch_all(cfg, audit, full=args.full, symbols=symbols)
+    ok = True
+    for sym, r in report.items():
+        if r.get("ok"):
+            print(f"  {sym:<9} rows={r.get('rows'):>7}  {r.get('first')} → {r.get('last')}  new={r.get('new_rows')}")
+        else:
+            ok = False
+            print(f"  {sym:<9} 失败: {r.get('error')}")
+    return 0 if ok else 1
+
+
+def cmd_validate(args) -> int:
+    cfg, logger, audit = _ctx(args)
+    report = validate_all(cfg, audit)
+    bad = 0
+    for sym, r in report.items():
+        flag = "OK " if r["ok"] else "ERR"
+        print(f"  {flag} {sym:<9} rows={r['rows']:>7} first={r['first']} last={r['last']} "
+              f"stale={r['staleness_hours']}h gaps={r['gap_count']}")
+        for issue in r["issues"]:
+            print(f"      [{issue['severity']}] {issue['code']}: {issue['detail']}")
+        bad += 0 if r["ok"] else 1
+    return 0 if bad == 0 else 1
+
+
+def cmd_backtest(args) -> int:
+    cfg, logger, audit = _ctx(args)
+    panel = load_panel(cfg)
+    if panel.empty:
+        print("没有可用数据，请先 batrader fetch", file=sys.stderr)
+        return 1
+    audit.event("signal", "panel_ready", rows=int(len(panel)), first=str(panel.index[0]), last=str(panel.index[-1]),
+                symbols=list(panel.columns))
+    payload = run_and_save(cfg, panel)
+    audit.event("signal", "backtest_done",
+                total=payload["main"]["total"], cagr=payload["main"]["cagr"],
+                mdd=payload["main"]["mdd"], bars=payload["main"]["bars"])
+
+    m, s = payload["main"], payload["stress"]
+    print(f"样本区间 {m['first']} → {m['last']}  ({m['bars']} bars, {m['years']} 年)")
+    for label, x in (("10bp", m), ("20bp", s)):
+        oos = x.get("oos") or {}
+        print(f"  {label}: 累计 {x['total']*100:,.1f}%  年化 {x['cagr']*100:.1f}%  "
+              f"MDD {x['mdd']*100:.1f}%  Calmar {x['calmar']:.2f}  "
+              f"OOS {oos.get('total') and oos['total']*100:,.1f}%")
+    print(f"  持仓占比 {m['exposure']*100:.1f}%  换手 {m['turnover_annual']:.1f}×/年  调仓 {m['switches']} 次")
+    ts = m.get("trade_stats") or {}
+    print(f"  交易段 {ts.get('count')}  胜率 {ts.get('win_rate', 0)*100:.2f}%  PF {ts.get('profit_factor')}")
+    sig = payload.get("signal") or {}
+    target = sig.get("target") or []
+    print(f"  当前 bar {sig.get('bar_time')}  目标 {'/'.join(target) if target else 'USDT 现金'}")
+    print(f"  结果已写入 {cfg.data.backtest_dir}/result.json")
+    return 0
+
+
+def cmd_signal(args) -> int:
+    cfg, logger, audit = _ctx(args)
+    panel = load_panel(cfg)
+    momentum = compute_momentum(panel, cfg.strategy.n)
+    weights = compute_weights(momentum, top_k=cfg.strategy.top_k, entry=cfg.strategy.entry, exit=cfg.strategy.exit)
+    snap = momentum_snapshot(momentum, weights)
+    audit.event("signal", "snapshot", **snap)
+    print(f"bar {snap['bar_time']}")
+    for r in snap["rows"]:
+        mom = "—" if r["momentum"] is None else f"{r['momentum']*100:+.2f}%"
+        print(f"  #{r['rank'] if r['rank'] else '-'} {r['symbol']:<9} mom={mom:>9}  w={r['weight']*100:>5.1f}%")
+    print(f"目标: {'/'.join(snap['target']) if snap['target'] else 'USDT 现金'}")
+    return 0
+
+
+def cmd_serve(args) -> int:
+    from .web.app import serve
+
+    cfg, logger, _ = _ctx(args)
+    logger.info("web 启动 http://%s:%s", cfg.web.host, cfg.web.port)
+    serve(cfg)
+    return 0
+
+
+def cmd_doctor(args) -> int:
+    cfg = load_config(args.config)
+    secrets = load_secrets()
+    print(f"配置文件   {cfg.path}")
+    print(f"项目根目录 {cfg.root}")
+    print(f"策略       {cfg.strategy.name}  {cfg.strategy.universe} {cfg.strategy.interval} n={cfg.strategy.n}")
+    print(f"执行模式   {cfg.execution.mode}  testnet={cfg.execution.testnet}")
+    print(f"Binance 密钥 {'已配置' if has_binance_credentials(secrets) else '未配置（L1 回测不需要）'}")
+    print(f"代理       {cfg.execution.proxy or '未设置'}")
+    for sym in cfg.strategy.universe:
+        p = cfg.data.klines_path(sym)
+        print(f"  {sym:<9} {'存在' if p.exists() else '缺失'}  {p}")
+    return 0
+
+
+def cmd_status(args) -> int:
+    cfg = load_config(args.config)
+    rows = data_status(cfg)
+    print(json.dumps(rows, ensure_ascii=False, indent=2, default=str))
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="batrader", description="Binance 动量轮动策略回测/执行系统")
+    p.add_argument("--config", default=None, help="配置文件路径，默认 config/strategy.toml")
+    sub = p.add_subparsers(dest="command", required=True)
+
+    f = sub.add_parser("fetch", help="抓取/增量更新 Binance Vision K 线")
+    f.add_argument("--full", action="store_true", help="忽略本地数据，从策略起点全量重抓")
+    f.add_argument("--symbols", default=None, help="逗号分隔，默认整个 universe")
+    f.set_defaults(func=cmd_fetch)
+
+    v = sub.add_parser("validate", help="完整性校验")
+    v.set_defaults(func=cmd_validate)
+
+    b = sub.add_parser("backtest", help="跑回测并落盘")
+    b.set_defaults(func=cmd_backtest)
+
+    s = sub.add_parser("signal", help="打印当前信号")
+    s.set_defaults(func=cmd_signal)
+
+    srv = sub.add_parser("serve", help="启动本地看板")
+    srv.set_defaults(func=cmd_serve)
+
+    d = sub.add_parser("doctor", help="检查配置/密钥/数据")
+    d.set_defaults(func=cmd_doctor)
+
+    st = sub.add_parser("status", help="打印数据清单")
+    st.set_defaults(func=cmd_status)
+    return p
+
+
+def main(argv=None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        return args.func(args)
+    except ConfigError as exc:
+        print(f"配置错误: {exc}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

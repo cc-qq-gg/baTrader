@@ -1,0 +1,185 @@
+"""配置加载：策略参数、数据路径、执行参数与密钥分离。"""
+
+from __future__ import annotations
+
+import tomllib
+from dataclasses import dataclass
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+
+DEFAULT_CONFIG = ROOT / "config" / "strategy.toml"
+DEFAULT_SECRETS = ROOT / "config" / "secrets.toml"
+
+
+class ConfigError(RuntimeError):
+    """配置缺失或非法。"""
+
+
+@dataclass(frozen=True)
+class StrategyConfig:
+    name: str
+    universe: list[str]
+    interval: str
+    momentum: str
+    n: int
+    entry: float
+    exit: float
+    top_k: int
+    cost_bps: float
+    cost_bps_stress: float
+    start: str
+    oos_start: str
+
+    def __post_init__(self) -> None:
+        if not self.universe:
+            raise ConfigError("strategy.universe 不能为空")
+        if self.momentum not in ("px_ma",):
+            raise ConfigError(f"暂不支持的动量口径: {self.momentum}")
+        if self.n <= 0:
+            raise ConfigError("strategy.n 必须为正整数")
+        if self.top_k <= 0:
+            raise ConfigError("strategy.top_k 必须为正整数")
+        if self.top_k > len(self.universe):
+            raise ConfigError("strategy.top_k 不能大于标的数量")
+
+
+@dataclass(frozen=True)
+class DataConfig:
+    root: Path
+    source: str
+    vision_base: str
+    raw_dir: Path
+    klines_dir: Path
+    manifest_dir: Path
+    backtest_dir: Path
+    state_dir: Path
+    max_gap_multiplier: float
+    max_staleness_hours: float
+
+    def klines_path(self, symbol: str) -> Path:
+        return self.klines_dir / f"{symbol}.csv"
+
+    def manifest_path(self, symbol: str) -> Path:
+        return self.manifest_dir / f"{symbol}.json"
+
+
+@dataclass(frozen=True)
+class ExecutionConfig:
+    mode: str
+    testnet: bool
+    proxy: str
+    quote_currency: str
+    paper_capital: float
+    max_slippage_bps: int
+    order_type: str
+
+    def __post_init__(self) -> None:
+        if self.mode not in ("paper", "live"):
+            raise ConfigError(f"execution.mode 只能是 paper/live，当前 {self.mode}")
+
+
+@dataclass(frozen=True)
+class WebConfig:
+    host: str
+    port: int
+
+
+@dataclass(frozen=True)
+class LoggingConfig:
+    dir: Path
+    level: str
+
+
+@dataclass(frozen=True)
+class AppConfig:
+    root: Path
+    path: Path
+    strategy: StrategyConfig
+    data: DataConfig
+    execution: ExecutionConfig
+    web: WebConfig
+    logging: LoggingConfig
+
+
+def _pick(section: dict, key: str, default=None):
+    if key in section:
+        return section[key]
+    if default is not None:
+        return default
+    raise ConfigError(f"缺少配置项: {key}")
+
+
+def load_config(path: str | Path | None = None) -> AppConfig:
+    cfg_path = Path(path) if path else DEFAULT_CONFIG
+    if not cfg_path.exists():
+        raise ConfigError(f"配置文件不存在: {cfg_path}")
+    root = cfg_path.resolve().parents[1]
+    with cfg_path.open("rb") as fh:
+        raw = tomllib.load(fh)
+
+    st = raw.get("strategy", {})
+    dc = raw.get("data", {})
+    ex = raw.get("execution", {})
+    wb = raw.get("web", {})
+    lg = raw.get("logging", {})
+
+    data = DataConfig(
+        root=root,
+        source=dc.get("source", "vision"),
+        vision_base=dc.get("vision_base", "https://data.binance.vision"),
+        raw_dir=root / dc.get("raw_dir", "data/raw"),
+        klines_dir=root / dc.get("klines_dir", "data/klines"),
+        manifest_dir=root / dc.get("manifest_dir", "data/manifests"),
+        backtest_dir=root / dc.get("backtest_dir", "data/backtest"),
+        state_dir=root / dc.get("state_dir", "data/state"),
+        max_gap_multiplier=float(dc.get("max_gap_multiplier", 1.5)),
+        max_staleness_hours=float(dc.get("max_staleness_hours", 9)),
+    )
+
+    return AppConfig(
+        root=root,
+        path=cfg_path,
+        strategy=StrategyConfig(
+            name=st.get("name", "top1_pxma120"),
+            universe=list(st.get("universe", ["BTCUSDT"])),
+            interval=st.get("interval", "4h"),
+            momentum=st.get("momentum", "px_ma"),
+            n=int(st.get("n", 120)),
+            entry=float(st.get("entry", 0.05)),
+            exit=float(st.get("exit", 0.0)),
+            top_k=int(st.get("top_k", 1)),
+            cost_bps=float(st.get("cost_bps", 10.0)),
+            cost_bps_stress=float(st.get("cost_bps_stress", 20.0)),
+            start=st.get("start", "2020-10-01"),
+            oos_start=st.get("oos_start", "2024-01-01"),
+        ),
+        data=data,
+        execution=ExecutionConfig(
+            mode=ex.get("mode", "paper"),
+            testnet=bool(ex.get("testnet", True)),
+            proxy=ex.get("proxy", ""),
+            quote_currency=ex.get("quote_currency", "USDT"),
+            paper_capital=float(ex.get("paper_capital", 10000.0)),
+            max_slippage_bps=int(ex.get("max_slippage_bps", 30)),
+            order_type=ex.get("order_type", "market"),
+        ),
+        web=WebConfig(host=wb.get("host", "127.0.0.1"), port=int(wb.get("port", 8770))),
+        logging=LoggingConfig(dir=root / lg.get("dir", "logs"), level=lg.get("level", "INFO")),
+    )
+
+
+def load_secrets(path: str | Path | None = None) -> dict:
+    """读取密钥文件；缺失时返回空配置（L1 回测不需要密钥）。"""
+    p = Path(path) if path else DEFAULT_SECRETS
+    if not p.exists():
+        return {}
+    with p.open("rb") as fh:
+        return tomllib.load(fh)
+
+
+def has_binance_credentials(secrets: dict) -> bool:
+    b = secrets.get("binance", {})
+    key = str(b.get("api_key", "")).strip()
+    secret = str(b.get("secret", "")).strip()
+    return bool(key and secret and key != "REPLACE_ME" and secret != "REPLACE_ME")
