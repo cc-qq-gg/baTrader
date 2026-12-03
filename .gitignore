@@ -12,9 +12,9 @@ wheels/
 # Secrets (user-provided, never commit)
 config/secrets.toml
 
-# Runtime data and logs
-data/
-logs/
+# Runtime data and logs（仅仓库根目录，勿匹配 src/batrader/data）
+/data/
+/logs/
 
 # Tooling
 .pytest_cache/
