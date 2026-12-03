@@ -6,7 +6,7 @@ from fastapi.testclient import TestClient
 
 from batrader.config import load_config
 from batrader.strategy.backtest import run_and_save
-from batrader.web.app import build_chart_svg, create_app
+from batrader.web.app import create_app
 
 TOML = """
 [strategy]
@@ -57,17 +57,6 @@ def _panel() -> pd.DataFrame:
     return pd.DataFrame({"BTCUSDT": a, "ETHUSDT": b}, index=idx)
 
 
-def test_chart_svg_renders():
-    pts = [{"t": "2020-01-01", "v": 1.0}, {"t": "2021-01-01", "v": 10.0}]
-    svg = build_chart_svg(pts, pts)
-    assert svg.startswith("<svg")
-    assert "polyline" in svg
-
-
-def test_chart_svg_empty():
-    assert "暂无净值数据" in build_chart_svg([], [])
-
-
 def test_dashboard_renders_with_result(tmp_path):
     cfg = _cfg(tmp_path)
     panel = _panel()
@@ -82,6 +71,28 @@ def test_dashboard_renders_with_result(tmp_path):
     assert "10bp" in body and "20bp" in body
     assert client.get("/api/health").json()["ok"] is True
     assert "main" in client.get("/api/result").json()
+
+
+def test_api_momentum_payload(tmp_path):
+    cfg = _cfg(tmp_path)
+    run_and_save(cfg, _panel())
+    client = TestClient(create_app(cfg))
+    data = client.get("/api/momentum").json()
+    assert data["nav"], "应返回净值点位"
+    assert data["nav"][0]["t"] > 1_000_000_000_000, "时间戳应为毫秒"
+    assert [row["years"] for row in data["spans"]] == [1, 3, 5, 0]
+    assert data["spans"][-1]["total"] is not None
+    assert data["meta"]["name"] == "demo"
+    assert isinstance(data["episodes"], list)
+    assert isinstance(data["assets"], list)
+
+
+def test_static_lightweight_charts_served(tmp_path):
+    cfg = _cfg(tmp_path)
+    client = TestClient(create_app(cfg))
+    resp = client.get("/static/vendor/lightweight-charts.standalone.production.js")
+    assert resp.status_code == 200
+    assert "LightweightCharts" in resp.text
 
 
 def test_dashboard_without_result(tmp_path):

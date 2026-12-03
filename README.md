@@ -17,6 +17,25 @@ uv run batrader signal            # 打印最后一根已收盘 bar 的信号
 uv run batrader serve             # http://127.0.0.1:8770/ 本地看板
 ```
 
+## 本地看板
+
+`uv run batrader serve`（默认 `http://127.0.0.1:8770/`）是只读看板，布局参考 quantauto 动量页：
+
+- **区间切换**：`1 年 / 3 年 / 5 年 / 全部`，按钮内直接显示该区间收益；切换后指标卡、
+  净值图、年度收益同步重算。全部区间使用 bar 级回测指标，子区间用采样净值重算。
+- **指标卡**：默认收起（`<details>`），摘要行给 CAGR / 回撤 / Sharpe；展开看区间收益、
+  Calmar、交易段、胜率、平均持有等。
+- **交互净值图**：lightweight-charts（`static/vendor/`，随仓库分发，不走 CDN）；
+  10bp / 20bp 策略净值 + 四个币种（区间起点归一）同图，对数价格轴，十字光标浮层。
+- **年度收益**：右侧年度条，点年份展开该年交易段（入场/出场/标的/持有/收益）。
+- **保留**：当前信号（动量排行条 + 目标仓位）、纸面账户、实盘账户（待确认订单、
+  对账漂移）、数据健康与审计流水。
+
+数据接口：`GET /api/momentum` 返回 `meta / spans / nav / nav_stress / assets / episodes / signal`，
+时间戳统一为 UTC 毫秒，前端按区间切片。图表库为 vendor 静态文件，`/static/vendor/...`。
+
+非 debug 模式改模板需重启 `serve` 才生效。
+
 ## 纸面执行（L2）
 
 ```bash
@@ -120,7 +139,8 @@ src/batrader/
   execution/exchange.py     ccxt 适配、交易规则取整、幂等下单与成交确认
   execution/live.py         实盘引擎：最近收盘 bar、部分成交恢复、余额对账与漂移拦截
   execution/scheduler.py    轮询调度与心跳
-  web/app.py + templates/   本地看板
+  web/app.py + templates/   本地看板（标准页 + /api/momentum 数据接口）
+  web/static/vendor/        lightweight-charts 静态分发
   cli.py                    命令行入口
 tests/                      pytest（信号/回测/校验/解析/页面）
 ```

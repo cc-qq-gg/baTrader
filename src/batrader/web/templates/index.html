@@ -17,7 +17,8 @@
   a{color:var(--teal);text-decoration:none}
   code{background:#0c1421;border:1px solid var(--line);border-radius:5px;padding:1px 6px;font-size:12px;color:#9fd6ff}
   .wrap{max-width:1280px;margin:0 auto;padding:26px 22px 60px}
-  header.top{display:flex;flex-wrap:wrap;gap:14px;align-items:flex-end;justify-content:space-between;margin-bottom:22px}
+  .spacer{flex:1}
+  header.top{display:flex;flex-wrap:wrap;gap:14px;align-items:flex-end;justify-content:space-between;margin-bottom:18px}
   h1{font-size:24px;margin:0;letter-spacing:.2px}
   h1 .sub{font-size:13px;color:var(--muted);font-weight:400;margin-left:10px}
   .badges{display:flex;gap:8px;flex-wrap:wrap}
@@ -26,23 +27,10 @@
   .badge.warn{color:var(--amber);border-color:#4a3a17;background:#241d0f}
   .badge.err{color:var(--red);border-color:#4d2121;background:#241012}
   .grid{display:grid;gap:16px}
-  .cols-2{grid-template-columns:1.15fr .85fr}
-  .cols-3{grid-template-columns:repeat(3,1fr)}
-  .cols-4{grid-template-columns:repeat(4,1fr)}
-  @media(max-width:980px){.cols-3,.cols-4{grid-template-columns:1fr 1fr}}
-  @media(max-width:820px){.cols-2{grid-template-columns:1fr}}
-  @media(max-width:640px){.cols-2,.cols-3,.cols-4{grid-template-columns:1fr}}
+  @media(max-width:900px){ #bottomGrid{grid-template-columns:1fr !important} }
   .card{background:linear-gradient(180deg,var(--panel2),var(--panel));border:1px solid var(--line);
         border-radius:14px;padding:16px 18px;box-shadow:0 8px 26px rgba(0,0,0,.22)}
-  .card h2{font-size:13px;letter-spacing:.12em;text-transform:uppercase;color:var(--muted);margin:0 0 12px;font-weight:600}
-  .kv{display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:10px}
-  .kv div{background:#0e1521;border:1px solid #1b2434;border-radius:10px;padding:9px 11px}
-  .kv .k{font-size:11px;color:var(--dim);letter-spacing:.04em}
-  .kv .v{font-size:15px;font-weight:600;margin-top:2px}
-  .metric{background:#0e1521;border:1px solid #1b2434;border-radius:12px;padding:12px 14px}
-  .metric .lab{font-size:11px;color:var(--dim);letter-spacing:.05em;text-transform:uppercase}
-  .metric .val{font-size:22px;font-weight:700;margin-top:4px;font-variant-numeric:tabular-nums}
-  .metric .hint{font-size:11px;color:var(--muted);margin-top:3px}
+  .card h2{font-size:12px;letter-spacing:.12em;text-transform:uppercase;color:var(--muted);margin:0;font-weight:600}
   .pos{color:var(--green)} .neg{color:var(--red)} .teal{color:var(--teal)} .amber{color:var(--amber)}
   table{width:100%;border-collapse:collapse;font-size:13px}
   th,td{padding:7px 9px;border-bottom:1px solid #1b2434;text-align:right;font-variant-numeric:tabular-nums}
@@ -50,19 +38,10 @@
   th{font-size:11px;color:var(--dim);font-weight:600;text-transform:uppercase;letter-spacing:.05em}
   tbody tr:hover{background:#131c2a}
   .muted{color:var(--muted)} .small{font-size:12px} .tiny{font-size:11px}
-  .chart{width:100%;height:auto;display:block}
-  .grid{stroke:#1c2637;stroke-width:1}
-  .grid.faint{stroke:#161f2d;stroke-dasharray:2 5}
-  .axis{fill:#64748b;font-size:11px}
-  .legend{fill:#9aa8bc;font-size:12px}
-  .line{fill:none;stroke-width:1.7;vector-effect:non-scaling-stroke}
-  .line.main{stroke:var(--teal)}
-  .line.stress{stroke:var(--amber);opacity:.85;stroke-width:1.2}
   .note{border-left:3px solid #2b3b52;padding:8px 12px;background:#0e1521;border-radius:0 10px 10px 0;color:var(--muted);font-size:12.5px}
   .pill{display:inline-block;padding:1px 8px;border-radius:999px;font-size:11px;border:1px solid var(--line);color:var(--muted)}
   .pill.sym{color:var(--blue);border-color:#26385c;background:#0f1828}
   .pill.cash{color:var(--muted)}
-  .issues{display:flex;flex-direction:column;gap:6px}
   .issue{font-size:12px;padding:6px 9px;border-radius:8px;background:#0e1521;border:1px solid #1b2434}
   .issue.error{border-color:#4d2121;color:#ffb4b4}
   .issue.warn{border-color:#4a3a17;color:#ffd996}
@@ -70,6 +49,81 @@
   td,th{overflow-wrap:anywhere}
   details summary{cursor:pointer;color:var(--muted);font-size:12px}
   footer{margin-top:26px;color:var(--dim);font-size:12px}
+  .mb16{margin-bottom:16px}
+
+  /* 区间按钮：按钮内嵌该区间收益，切换不占额外版面 */
+  .toolbar{display:flex;flex-wrap:wrap;align-items:center;gap:10px;margin-bottom:14px}
+  .k{font-size:11px;color:var(--dim);letter-spacing:.05em;text-transform:uppercase}
+  .chips{display:flex;gap:6px;flex-wrap:wrap}
+  .chips button{background:var(--panel);border:1px solid var(--line);color:var(--text);
+    border-radius:9px;padding:5px 10px;font-size:12.5px;cursor:pointer;min-width:64px;font-family:inherit}
+  .chips button:hover{border-color:#34445f}
+  .chips button.on{border-color:#1f4f4a;background:#0f2422;color:var(--teal)}
+  .chips button .rv{display:block;font-size:10.5px;line-height:1.2;color:var(--dim);margin-top:1px}
+  .chips button .rv.pos{color:var(--green)} .chips button .rv.neg{color:var(--red)}
+
+  /* 指标卡：默认收起，摘要行给关键三项 */
+  details.kpi{padding:12px 16px}
+  details.kpi summary{color:var(--text);font-size:13px;font-weight:600;letter-spacing:.04em}
+  details.kpi summary .hint{color:var(--muted);font-weight:400;margin-left:10px;font-size:12px}
+  .cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(118px,1fr));gap:10px;margin-top:12px}
+  .cards .card{background:#0e1521;border:1px solid #1b2434;border-radius:10px;padding:9px 11px;box-shadow:none}
+  .cards .card .k{font-size:10.5px}
+  .cards .card .v{font-size:17px;font-weight:700;margin-top:2px;font-variant-numeric:tabular-nums}
+
+  /* 主区：图左、年度右；窄屏单列 */
+  .mom{grid-template-columns:minmax(0,1fr) 340px;margin-bottom:16px;align-items:start}
+  @media(max-width:980px){.mom{grid-template-columns:1fr}}
+  .chart-card{padding:14px 16px 10px;position:relative}
+  .chart-head{display:flex;flex-wrap:wrap;align-items:baseline;gap:10px;margin-bottom:8px}
+  .chart-box{height:460px;width:100%}
+  @media(max-width:640px){.chart-box{height:360px}}
+  .legend{font-size:12px;color:var(--muted);display:flex;flex-wrap:wrap;gap:10px}
+  .tip{position:absolute;pointer-events:none;background:#0b111c;border:1px solid #2a3750;border-radius:8px;
+    padding:6px 9px;font-size:11.5px;color:var(--text);box-shadow:0 8px 20px rgba(0,0,0,.4);z-index:5;white-space:nowrap}
+  .tip .t{color:var(--muted);margin-bottom:2px}
+  .tip .v{font-variant-numeric:tabular-nums}
+  .side{padding:14px 16px}
+  .panel-head{display:flex;align-items:baseline;justify-content:space-between;gap:8px;margin-bottom:8px}
+  .panel-head b{font-size:13px}
+  .panel-head .hint{font-size:11px;color:var(--dim)}
+  .yearly{max-height:430px;overflow:auto;padding-right:2px}
+  .yr{margin-bottom:2px}
+  .yr-row{display:grid;grid-template-columns:44px minmax(0,1fr) 74px;grid-template-areas:"y bar v" "m m m";
+    gap:2px 8px;width:100%;background:none;border:0;border-radius:7px;padding:5px 4px;cursor:pointer;
+    color:var(--text);font:inherit;text-align:left}
+  .yr-row:hover{background:#131c2a}
+  .yr-y{grid-area:y;color:var(--muted);font-variant-numeric:tabular-nums}
+  .yr-bar{grid-area:bar;align-self:center;height:7px;background:#151f2e;border-radius:4px;overflow:hidden}
+  .yr-bar i{display:block;height:100%;background:rgba(74,222,128,.55);border-radius:4px}
+  .yr-bar i.down{background:rgba(248,113,113,.55)}
+  .yr-v{grid-area:v;text-align:right;font-variant-numeric:tabular-nums}
+  .yr-meta{grid-area:m;color:var(--dim);font-size:10.5px}
+  .ydetail{padding:2px 4px 8px 52px}
+  .ydetail table{font-size:12px}
+  .ydetail .empty{color:var(--dim);font-size:12px}
+  .side details.stats{margin-top:12px}
+  .side details.stats .kv{display:grid;grid-template-columns:repeat(2,1fr);gap:8px;margin-top:8px}
+  .side details.stats .kv div{background:#0e1521;border:1px solid #1b2434;border-radius:8px;padding:6px 8px}
+  .side details.stats .kv .k{font-size:10.5px;color:var(--dim)}
+  .side details.stats .kv .v{font-weight:600;font-variant-numeric:tabular-nums}
+
+  /* 动量排行条 */
+  .momlist{display:flex;flex-direction:column;gap:8px;margin-top:4px}
+  .momrow{display:grid;grid-template-columns:26px 92px minmax(0,1fr) 66px 54px;align-items:center;gap:10px;
+    padding:6px 8px;border-radius:9px;border:1px solid transparent}
+  .momrow.target{border-color:#1f4f4a;background:#0f1d1c}
+  .momrank{color:var(--dim);font-variant-numeric:tabular-nums;text-align:center}
+  .momsym{color:var(--blue);font-size:12.5px}
+  .momtrack{height:9px;background:#151f2e;border-radius:5px;overflow:hidden}
+  .momtrack i{display:block;height:100%;border-radius:5px;background:rgba(74,222,128,.65)}
+  .momtrack i.down{background:rgba(248,113,113,.65)}
+  .momval{text-align:right;font-variant-numeric:tabular-nums}
+  .momw{text-align:right;font-size:11px;color:var(--dim)}
+  .kv{display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:10px}
+  .kv div{background:#0e1521;border:1px solid #1b2434;border-radius:10px;padding:9px 11px}
+  .kv .k{font-size:11px;color:var(--dim);letter-spacing:.04em}
+  .kv .v{font-size:15px;font-weight:600;margin-top:2px}
 </style>
 </head>
 <body>
@@ -79,7 +133,7 @@
     <div>
       <h1>{{ cfg.strategy.name }}<span class="sub">{{ cfg.strategy.interval }} · 价格/MA{{ cfg.strategy.n }} · 前 {{ cfg.strategy.top_k }} 名 · 开仓 &gt;{{ (cfg.strategy.entry*100)|round(1) }}% · 平仓 &lt;{{ (cfg.strategy.exit*100)|round(1) }}%</span></h1>
       <div class="tiny muted" style="margin-top:6px">
-        {{ cfg.strategy.universe|join(' / ') }} · 数据源 Binance Vision 4h 现货 · {{ now }}
+        {{ cfg.strategy.universe|join(' / ') }} · Binance Vision 4h 现货 · {{ now }}
       </div>
     </div>
     <div class="badges">
@@ -94,60 +148,91 @@
   </header>
 
   {% if not has_result %}
-  <div class="card" style="margin-bottom:16px">
+  <div class="card mb16">
     <h2>下一步</h2>
     <p class="small muted">还没有回测结果。按顺序执行：</p>
     <p class="mono">uv run batrader fetch<br>uv run batrader validate<br>uv run batrader backtest<br>uv run batrader serve</p>
   </div>
   {% endif %}
 
-  <div class="grid cols-2" style="margin-bottom:16px">
-    <div class="card">
+  {% if has_result %}
+  <div class="toolbar">
+    <span class="k">区间</span>
+    <div class="chips" id="ranges">
+      {% for label, yrs in [('1 年', 1), ('3 年', 3), ('5 年', 5), ('全部', 0)] %}
+      <button data-years="{{ yrs }}"{% if yrs == 0 %} class="on"{% endif %}><span>{{ label }}</span><span class="rv" data-span="{{ yrs }}"></span></button>
+      {% endfor %}
+    </div>
+    <div class="spacer"></div>
+    <span class="tiny muted" id="rangeNote">{{ (main.first or '')[:10] }} → {{ (main.last or '')[:10] }}</span>
+  </div>
+
+  <details class="card kpi mb16" id="kpiBox">
+    <summary>指标<span class="hint" id="kpiHint">CAGR {{ main.cagr|pct }} · 回撤 {{ main.mdd|pct }} · Sharpe {{ main.sharpe|num(2) }}</span></summary>
+    <div class="cards" id="cards"></div>
+  </details>
+
+  <div class="grid mom">
+    <section class="card chart-card">
+      <div class="chart-head">
+        <h2>净值曲线</h2>
+        <div class="legend" id="legend">10bp 主口径 · 20bp 压力口径 · 币种为区间起点归一</div>
+      </div>
+      <div class="chart-box" id="chart"></div>
+      <div class="tip" id="tip" hidden></div>
+    </section>
+    <aside class="card side">
+      <div class="panel-head"><b>年度收益</b><span class="hint">点年份看该年交易段</span></div>
+      <div class="yearly" id="yearly"></div>
+      <details class="stats">
+        <summary>全样本统计（10bp）</summary>
+        <div class="kv">
+          <div><div class="k">终值倍数</div><div class="v teal">{{ main.wealth|mult }}</div></div>
+          <div><div class="k">持仓占比</div><div class="v">{{ main.exposure|pct }}</div></div>
+          <div><div class="k">年换手</div><div class="v">{{ main.turnover_annual|num(1) }}×</div></div>
+          <div><div class="k">调仓次数</div><div class="v">{{ main.switches }}</div></div>
+          {% set ts = main.trade_stats or {} %}
+          <div><div class="k">交易段</div><div class="v">{{ ts.count or 0 }}</div></div>
+          <div><div class="k">盈亏比 PF</div><div class="v">{{ ts.profit_factor|num(2) }}</div></div>
+          <div><div class="k">中位收益</div><div class="v {{ 'pos' if (ts.median or 0) > 0 else 'neg' }}">{{ ts.median|pct(2) }}</div></div>
+          <div><div class="k">中位持有</div><div class="v">{{ ts.median_hold_days|num(1) }} 天</div></div>
+        </div>
+      </details>
+      <div class="note" style="margin-top:12px">
+        信号在 bar 收盘产生、下一根生效；不满足条件时 100% 持 USDT。区间指标按所选区间重算，全样本统计为完整回测。
+      </div>
+    </aside>
+  </div>
+
+  <div class="card mb16">
+    <div class="panel-head">
       <h2>当前信号（最后一根已收盘 bar）</h2>
-      {% if signal.rows %}
-      <div class="small muted" style="margin-bottom:8px">bar 时间 {{ signal.bar_time }}</div>
-      <table>
-        <thead><tr><th>标的</th><th>排名</th><th>动量</th><th>目标权重</th></tr></thead>
-        <tbody>
+      <span class="tiny muted">{% if signal.bar_time %}{{ signal.bar_time }}{% endif %}</span>
+    </div>
+    {% if signal.rows %}
+      <div class="momlist">
         {% for r in signal.rows %}
-          <tr>
-            <td><span class="pill sym">{{ r.symbol }}</span></td>
-            <td>{{ r.rank if r.rank is not none else '—' }}</td>
-            <td class="{{ 'pos' if (r.momentum or 0) > 0 else 'neg' }}">{{ r.mom_pct }}</td>
-            <td>{% if r.weight and r.weight > 0 %}<span class="pill sym">{{ (r.weight*100)|round(0)|int }}%</span>{% else %}<span class="muted">—</span>{% endif %}</td>
-          </tr>
+        <div class="momrow{% if r.in_target %} target{% endif %}">
+          <div class="momrank">#{{ r.rank if r.rank is not none else '—' }}</div>
+          <div class="momsym">{{ r.symbol }}</div>
+          <div class="momtrack"><i class="{{ 'down' if (r.momentum or 0) < 0 else '' }}" style="width:{{ r.bar_pct|round(1) }}%"></i></div>
+          <div class="momval {{ 'pos' if (r.momentum or 0) > 0 else 'neg' }}">{{ r.mom_pct }}</div>
+          <div class="momw">{% if r.weight and r.weight > 0 %}{{ (r.weight*100)|round(0)|int }}%{% else %}—{% endif %}</div>
+        </div>
         {% endfor %}
-        </tbody>
-      </table>
-      <div style="margin-top:10px" class="small">
+      </div>
+      <div class="small" style="margin-top:10px">
         目标：
         {% if signal.target %}{% for s in signal.target %}<span class="pill sym">{{ s }}</span> {% endfor %}
         {% else %}<span class="pill cash">USDT 现金</span>{% endif %}
       </div>
-      {% else %}
+    {% else %}
       <p class="muted small">暂无信号（先跑 backtest）。</p>
-      {% endif %}
-    </div>
-
-    <div class="card">
-      <h2>策略参数</h2>
-      <div class="kv">
-        <div><div class="k">动量口径</div><div class="v">{{ cfg.strategy.momentum }}</div></div>
-        <div><div class="k">窗口 n</div><div class="v">{{ cfg.strategy.n }} × {{ cfg.strategy.interval }}</div></div>
-        <div><div class="k">开仓阈值</div><div class="v">&gt; {{ (cfg.strategy.entry*100)|round(1) }}%</div></div>
-        <div><div class="k">平仓阈值</div><div class="v">&lt; {{ (cfg.strategy.exit*100)|round(1) }}%</div></div>
-        <div><div class="k">持仓数 top_k</div><div class="v">{{ cfg.strategy.top_k }}</div></div>
-        <div><div class="k">主口径成本</div><div class="v">{{ cfg.strategy.cost_bps|round(1) }} bp</div></div>
-        <div><div class="k">压力成本</div><div class="v">{{ cfg.strategy.cost_bps_stress|round(1) }} bp</div></div>
-        <div><div class="k">样本外起点</div><div class="v">{{ cfg.strategy.oos_start }}</div></div>
-      </div>
-      <div class="note" style="margin-top:12px">
-        单一标的 100% 仓位；不满足条件时全部持 USDT 现金。信号在 bar 收盘产生，下一根生效。
-      </div>
-    </div>
+    {% endif %}
   </div>
+  {% endif %}
 
-  <div class="card" style="margin-bottom:16px">
+  <div class="card mb16">
     <h2>纸面账户（{{ cfg.execution.mode }}）</h2>
     {% if kill %}
       <div class="issue error" style="margin-bottom:10px">KILL 已启用 · {{ kill.reason }} · {{ kill.ts }}</div>
@@ -180,7 +265,7 @@
   </div>
 
   {% if live %}
-  <div class="card" style="margin-bottom:16px">
+  <div class="card mb16">
     <h2>实盘账户（Binance {{ 'testnet' if cfg.execution.testnet else 'mainnet' }}）</h2>
     {% if not cfg.execution.testnet %}
       <div class="issue error" style="margin-bottom:10px">主网实盘：下单使用真实资金</div>
@@ -223,106 +308,7 @@
   </div>
   {% endif %}
 
-  {% if has_result %}
-  <div class="grid cols-4" style="margin-bottom:16px">
-    {% for label, m, cls in [('10bp 主口径', main, 'teal'), ('20bp 压力口径', stress, 'amber')] %}
-    <div class="metric">
-      <div class="lab">{{ label }} · 终值倍数</div>
-      <div class="val {{ cls }}">{{ m.wealth|mult }}</div>
-      <div class="hint">{{ m.first }} → {{ m.last }}（{{ m.years }} 年）</div>
-    </div>
-    <div class="metric">
-      <div class="lab">{{ label }} · 年化 / 回撤</div>
-      <div class="val">{{ m.cagr|pct }}</div>
-      <div class="hint">最大回撤 <span class="neg">{{ m.mdd|pct }}</span></div>
-    </div>
-    {% endfor %}
-  </div>
-
-  <div class="card" style="margin-bottom:16px">
-    <h2>净值曲线（对数轴，10bp vs 20bp）</h2>
-    {{ chart_svg|safe }}
-  </div>
-
-  <div class="grid cols-2" style="margin-bottom:16px">
-    <div class="card">
-      <h2>核心指标</h2>
-      <table>
-        <thead><tr><th>指标</th><th>10bp</th><th>20bp</th></tr></thead>
-        <tbody>
-          <tr><td>终值倍数</td><td class="teal">{{ main.wealth|mult }}</td><td class="amber">{{ stress.wealth|mult }}</td></tr>
-          <tr><td>累计收益</td><td>{{ main.total|pct }}</td><td>{{ stress.total|pct }}</td></tr>
-          <tr><td>年化收益</td><td>{{ main.cagr|pct }}</td><td>{{ stress.cagr|pct }}</td></tr>
-          <tr><td>最大回撤</td><td class="neg">{{ main.mdd|pct }}</td><td class="neg">{{ stress.mdd|pct }}</td></tr>
-          <tr><td>Calmar</td><td>{{ main.calmar|num(2) }}</td><td>{{ stress.calmar|num(2) }}</td></tr>
-          <tr><td>Sharpe</td><td>{{ main.sharpe|num(2) }}</td><td>{{ stress.sharpe|num(2) }}</td></tr>
-          <tr><td>样本外终值</td><td>{{ main.oos.wealth|mult }}</td><td>{{ stress.oos.wealth|mult }}</td></tr>
-          <tr><td>样本外回撤</td><td class="neg">{{ main.oos.mdd|pct }}</td><td class="neg">{{ stress.oos.mdd|pct }}</td></tr>
-          <tr><td>持仓占比</td><td>{{ main.exposure|pct }}</td><td>{{ stress.exposure|pct }}</td></tr>
-          <tr><td>换手 / 年</td><td>{{ main.turnover_annual|num(1) }}×</td><td>{{ stress.turnover_annual|num(1) }}×</td></tr>
-          <tr><td>调仓次数</td><td>{{ main.switches }}</td><td>{{ stress.switches }}</td></tr>
-          <tr><td>bar 数</td><td>{{ main.bars }}</td><td>{{ stress.bars }}</td></tr>
-        </tbody>
-      </table>
-    </div>
-
-    <div class="card">
-      <h2>交易段统计（已平仓，10bp）</h2>
-      {% set ts = main.trade_stats or {} %}
-      <div class="kv">
-        <div><div class="k">交易段</div><div class="v">{{ ts.count or 0 }}</div></div>
-        <div><div class="k">胜率</div><div class="v">{{ ts.win_rate|pct }}</div></div>
-        <div><div class="k">盈亏比 PF</div><div class="v">{{ ts.profit_factor|num(2) }}</div></div>
-        <div><div class="k">中位收益</div><div class="v {{ 'pos' if (ts.median or 0) > 0 else 'neg' }}">{{ ts.median|pct(2) }}</div></div>
-        <div><div class="k">最好</div><div class="v pos">{{ ts.best|pct }}</div></div>
-        <div><div class="k">最差</div><div class="v neg">{{ ts.worst|pct }}</div></div>
-        <div><div class="k">平均持有</div><div class="v">{{ ts.avg_hold_days|num(1) }} 天</div></div>
-        <div><div class="k">中位持有</div><div class="v">{{ ts.median_hold_days|num(1) }} 天</div></div>
-      </div>
-      {% set ost = ts.oos or {} %}
-      <div class="note" style="margin-top:12px">
-        样本外（{{ cfg.strategy.oos_start }} 起）：{{ ost.count or 0 }} 段，胜率 {{ ost.win_rate|pct }}，中位 {{ ost.median|pct(2) }}。
-        策略收益高度集中，少数极端交易贡献大部分累计收益——这是肥尾特征，也是仓位必须受控的原因。
-      </div>
-    </div>
-  </div>
-
-  <div class="card" style="margin-bottom:16px">
-    <h2>分年度收益</h2>
-    <table>
-      <thead><tr><th>年份</th><th>10bp</th><th>20bp</th></tr></thead>
-      <tbody>
-      {% for y in years %}
-        {% set a = (main.yearly or {}).get(y) %}
-        {% set b = (stress.yearly or {}).get(y) %}
-        <tr><td>{{ y }}</td>
-            <td class="{{ 'pos' if (a or 0) > 0 else 'neg' }}">{{ a|pct }}</td>
-            <td class="{{ 'pos' if (b or 0) > 0 else 'neg' }}">{{ b|pct }}</td></tr>
-      {% endfor %}
-      </tbody>
-    </table>
-  </div>
-
-  <div class="card" style="margin-bottom:16px">
-    <h2>最近交易段（按入场时间倒序，最多 20 条）</h2>
-    <table>
-      <thead><tr><th>标的</th><th>入场</th><th>出场</th><th>天数</th><th>收益</th></tr></thead>
-      <tbody>
-      {% for e in episodes %}
-        <tr>
-          <td><span class="pill sym">{{ e.symbol }}</span></td>
-          <td class="mono">{{ e.entry_time }}</td>
-          <td class="mono">{{ e.exit_time }}{% if e.open %} <span class="pill cash">持仓中</span>{% endif %}</td>
-          <td>{{ e.days }}</td>
-          <td class="{{ 'pos' if (e.return or 0) > 0 else 'neg' }}">{{ e.return_pct }}</td>
-        </tr>
-      {% endfor %}
-      </tbody>
-    </table>
-  </div>
-  {% endif %}
-
-  <div class="grid cols-2" style="margin-bottom:16px">
+  <div class="grid" style="grid-template-columns:1fr 1fr;gap:16px" id="bottomGrid">
     <div class="card">
       <h2>数据健康</h2>
       <table>
@@ -345,10 +331,10 @@
         </tbody>
       </table>
       {% if validation_at %}<div class="tiny muted" style="margin-top:8px">校验时间 {{ validation_at }}</div>{% endif %}
-      <div class="issues" style="margin-top:10px">
+      <div style="margin-top:10px">
         {% for sym, v in validation.items() %}
           {% for issue in (v.issues or []) %}
-            <div class="issue {{ issue.severity }}">{{ sym }} · {{ issue.code }} · {{ issue.detail }}</div>
+            <div class="issue {{ issue.severity }}" style="margin-top:6px">{{ sym }} · {{ issue.code }} · {{ issue.detail }}</div>
           {% endfor %}
         {% endfor %}
       </div>
@@ -389,5 +375,299 @@
     </div>
   </footer>
 </div>
+
+{% if has_result %}
+<script src="/static/vendor/lightweight-charts.standalone.production.js"></script>
+<script>
+(() => {
+  const LWC = window.LightweightCharts;
+  const el = (id) => document.getElementById(id);
+  const MS_YEAR = 365.25 * 86400000;
+  const COLORS = ['#f7931a', '#7aa2f7', '#a371f7', '#ff7ab6', '#3fb950', '#e3b341'];
+  const fmtPct = (v, d = 2) => (v === null || v === undefined || !isFinite(v)) ? '—' : (v * 100).toFixed(d) + '%';
+  const fmtSpan = (v) => {
+    if (v === null || v === undefined || !isFinite(v)) return '';
+    const pct = v * 100;
+    return (Math.abs(pct) >= 100 ? pct.toFixed(0) : pct.toFixed(1)) + '%';
+  };
+  const sign = (v) => v > 0 ? 'pos' : (v < 0 ? 'neg' : '');
+  const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  const day = (ms) => new Date(ms).toISOString().slice(0, 10);
+
+  const S = { data: null, years: 0, chart: null, series: [], colors: {}, range: null };
+
+  function sliceRange(points, years) {
+    if (!points || !points.length) return [];
+    if (!years) return points;
+    const cut = points[points.length - 1].t - years * MS_YEAR;
+    const rows = points.filter((p) => p.t >= cut);
+    return rows.length ? rows : points.slice(-1);
+  }
+
+  function stats(points) {
+    if (!points || points.length < 2) return null;
+    const first = points[0], last = points[points.length - 1];
+    const total = last.v / first.v - 1;
+    const years = (last.t - first.t) / MS_YEAR;
+    const cagr = years > 0 ? Math.pow(last.v / first.v, 1 / years) - 1 : total;
+    let peak = first.v, mdd = 0;
+    const rets = [];
+    for (let i = 1; i < points.length; i += 1) {
+      const v = points[i].v, prev = points[i - 1].v;
+      if (v > peak) peak = v;
+      mdd = Math.min(mdd, v / peak - 1);
+      if (prev > 0) rets.push(v / prev - 1);
+    }
+    const mean = rets.reduce((a, b) => a + b, 0) / rets.length;
+    const varr = rets.reduce((a, b) => a + (b - mean) ** 2, 0) / rets.length;
+    const sd = Math.sqrt(varr);
+    const periods = years > 0 ? (points.length - 1) / years : 252;
+    const sharpe = sd > 0 ? mean / sd * Math.sqrt(periods) : 0;
+    const calmar = mdd < 0 ? cagr / Math.abs(mdd) : 0;
+    return { total, years, cagr, mdd, sharpe, calmar };
+  }
+
+  function inRange(ms, r) {
+    return ms !== null && ms !== undefined && r && ms >= r.start && ms <= r.end;
+  }
+
+  function episodesInRange(r) {
+    return (S.data.episodes || []).filter((e) => {
+      const key = e.open ? e.entry_ms : e.exit_ms;
+      return inRange(key, r);
+    });
+  }
+
+  function rangeInfo(years) {
+    const nav = sliceRange(S.data.nav, years);
+    if (!nav.length) return null;
+    return { years, start: nav[0].t, end: nav[nav.length - 1].t, nav };
+  }
+
+  function renderCards(r, nav) {
+    const meta = S.data.meta || {};
+    // 全部区间直接用 bar 级回测指标：采样净值会低估回撤
+    const st = (r.years === 0 && meta.cagr !== null && meta.cagr !== undefined)
+      ? { total: meta.total, cagr: meta.cagr, mdd: meta.mdd, sharpe: meta.sharpe, calmar: meta.calmar }
+      : (stats(nav) || {});
+    const eps = episodesInRange(r);
+    const closed = eps.filter((e) => !e.open);
+    const wins = closed.filter((e) => (e.return || 0) > 0).length;
+    const win = closed.length ? wins / closed.length : null;
+    const hold = closed.length ? closed.reduce((a, e) => a + (e.days || 0), 0) / closed.length : null;
+    const cards = [
+      ['区间总收益', fmtPct(st.total), sign(st.total)],
+      ['CAGR', fmtPct(st.cagr), sign(st.cagr)],
+      ['最大回撤', fmtPct(st.mdd), st.mdd < 0 ? 'neg' : ''],
+      ['Calmar', isFinite(st.calmar) ? st.calmar.toFixed(2) : '—', ''],
+      ['Sharpe', isFinite(st.sharpe) ? st.sharpe.toFixed(2) : '—', ''],
+      ['交易段', String(eps.length), ''],
+      ['胜率', win === null ? '—' : fmtPct(win, 1), win === null ? '' : sign(win - 0.5)],
+      ['平均持有', hold === null ? '—' : hold.toFixed(1) + ' 天', ''],
+      ['年换手（全样本）', (meta.turnover_annual ?? null) === null ? '—' : meta.turnover_annual.toFixed(1) + '×', ''],
+      ['持仓占比（全样本）', fmtPct(meta.exposure, 1), ''],
+    ];
+    el('cards').innerHTML = cards.map(([k, v, cls]) =>
+      `<div class="card"><div class="k">${k}</div><div class="v ${cls}">${v}</div></div>`).join('');
+    el('kpiHint').textContent = `CAGR ${fmtPct(st.cagr)} · 回撤 ${fmtPct(st.mdd)} · Sharpe ${isFinite(st.sharpe) ? st.sharpe.toFixed(2) : '—'}`;
+  }
+
+  function partialEdge(year, r) {
+    const startYear = new Date(r.start).getUTCFullYear();
+    const endYear = new Date(r.end).getUTCFullYear();
+    const bits = [];
+    if (year === startYear) bits.push('自 ' + day(r.start));
+    if (year === endYear) bits.push('至 ' + day(r.end));
+    return bits.join(' ');
+  }
+
+  function renderYearly(r) {
+    const byYear = new Map();
+    r.nav.forEach((p) => {
+      const y = new Date(p.t).getUTCFullYear();
+      if (!byYear.has(y)) byYear.set(y, { first: p, last: p });
+      else byYear.get(y).last = p;
+    });
+    const eps = episodesInRange(r);
+    const rows = [...byYear.entries()].sort((a, b) => a[0] - b[0]).map(([year, o]) => {
+      const ret = o.last.v / o.first.v - 1;
+      const te = eps.filter((e) => {
+        const key = e.open ? e.entry_ms : e.exit_ms;
+        return key && new Date(key).getUTCFullYear() === year;
+      });
+      const closed = te.filter((e) => !e.open);
+      const wins = closed.filter((e) => (e.return || 0) > 0).length;
+      const win = closed.length ? wins / closed.length : null;
+      const hold = closed.length ? closed.reduce((a, e) => a + (e.days || 0), 0) / closed.length : null;
+      return { year, ret, count: te.length, win, hold };
+    });
+    if (!rows.length) { el('yearly').innerHTML = '<div class="ydetail"><div class="empty">区间内无数据</div></div>'; return; }
+    const maxAbs = Math.max(1e-9, ...rows.map((x) => Math.abs(x.ret)));
+    el('yearly').innerHTML = rows.map((x) => {
+      const width = Math.min(100, Math.abs(x.ret) / maxAbs * 100).toFixed(1);
+      const tone = x.ret > 0 ? 'pos' : (x.ret < 0 ? 'neg' : '');
+      const metaText = x.count
+        ? `${x.count} 段 · 胜率 ${x.win === null ? '—' : fmtPct(x.win, 1)} · 均持 ${x.hold === null ? '—' : x.hold.toFixed(1)} 天`
+        : '无交易段';
+      const edge = partialEdge(x.year, r);
+      return `<div class="yr">
+        <button class="yr-row" data-year="${x.year}" aria-expanded="false">
+          <span class="yr-y">${x.year}</span>
+          <span class="yr-bar"><i class="${x.ret < 0 ? 'down' : ''}" style="width:${width}%"></i></span>
+          <span class="yr-v ${tone}">${fmtPct(x.ret)}</span>
+          <span class="yr-meta">${metaText}${edge ? ' · ' + edge : ''}</span>
+        </button>
+      </div>`;
+    }).join('');
+  }
+
+  function yearDetail(year) {
+    const eps = episodesInRange(S.range).filter((e) => {
+      const key = e.open ? e.entry_ms : e.exit_ms;
+      return key && new Date(key).getUTCFullYear() === year;
+    });
+    if (!eps.length) return '<div class="ydetail"><div class="empty">该年没有交易段</div></div>';
+    const body = eps.map((e) => `<tr>
+      <td class="mono">${esc((e.entry || '').slice(5, 16))}</td>
+      <td class="mono">${e.open ? '<span class="pill cash">持仓中</span>' : esc((e.exit || '').slice(5, 16))}</td>
+      <td><span class="pill sym">${esc(e.symbol)}</span></td>
+      <td>${e.days ?? '—'}</td>
+      <td class="${sign(e.return)}">${fmtPct(e.return)}</td>
+    </tr>`).join('');
+    return `<div class="ydetail"><table>
+      <thead><tr><th>入场</th><th>出场</th><th>标的</th><th>天</th><th>收益</th></tr></thead>
+      <tbody>${body}</tbody></table></div>`;
+  }
+
+  function ensureChart() {
+    if (S.chart) return S.chart;
+    S.chart = LWC.createChart(el('chart'), {
+      autoSize: true,
+      layout: { background: { color: 'transparent' }, textColor: '#8b99ad', fontSize: 11 },
+      grid: { vertLines: { color: '#171f2c' }, horzLines: { color: '#171f2c' } },
+      rightPriceScale: { borderColor: '#222c3d', mode: LWC.PriceScaleMode.Logarithmic, scaleMargins: { top: 0.08, bottom: 0.08 } },
+      timeScale: { borderColor: '#222c3d', rightOffset: 4, minBarSpacing: 0.02, timeVisible: false },
+      crosshair: { mode: LWC.CrosshairMode.Normal },
+      localization: { locale: 'zh-CN' },
+    });
+    S.chart.subscribeCrosshairMove((param) => {
+      const tip = el('tip');
+      if (!param.time || !param.point || !S.series.length) { tip.hidden = true; return; }
+      const target = param.time * 1000;
+      const rows = S.series.map(({ label, line, color, points }) => {
+        const item = param.seriesData.get(line);
+        let value = item ? item.value : undefined;
+        if (value === undefined && points && points.length) {
+          // 币种为日线、策略为采样净值，时间轴无同点；退化为「不晚于光标」的最近点
+          let lo = 0, hi = points.length - 1, best = points[0];
+          while (lo <= hi) {
+            const mid = (lo + hi) >> 1;
+            if (points[mid].t <= target) { best = points[mid]; lo = mid + 1; } else hi = mid - 1;
+          }
+          value = best.v;
+        }
+        if (value === undefined) return null;
+        return `<div><span style="color:${color}">●</span> ${esc(label)} <span class="v">${value.toFixed(2)}</span></div>`;
+      }).filter(Boolean);
+      if (!rows.length) { tip.hidden = true; return; }
+      const box = el('chart').getBoundingClientRect();
+      const x = Math.min(Math.max(param.point.x + 14, 8), box.width - 150);
+      const y = Math.min(Math.max(param.point.y + 12, 8), box.height - 90);
+      tip.style.left = x + 'px';
+      tip.style.top = y + 'px';
+      tip.innerHTML = `<div class="t">${day(param.time * 1000)}</div>${rows.join('')}`;
+      tip.hidden = false;
+    });
+    return S.chart;
+  }
+
+  function drawChart(r) {
+    const chart = ensureChart();
+    S.series.forEach(({ line }) => chart.removeSeries(line));
+    S.series = [];
+    const nav = sliceRange(S.data.nav, r.years);
+    const nav20 = sliceRange(S.data.nav_stress, r.years);
+    const specs = [];
+    specs.push({ label: '10bp 策略', color: '#f5b84b', width: 2.5, points: nav });
+    if (nav20.length) specs.push({ label: '20bp 策略', color: '#2dd4bf', width: 1.3, points: nav20 });
+    (S.data.assets || []).forEach((asset, i) => {
+      const points = sliceRange(asset.points || [], r.years);
+      if (points.length < 2) return;
+      const base = points[0].v || 1;
+      specs.push({
+        label: asset.code, color: S.colors[asset.code] || COLORS[i % COLORS.length], width: 1.2,
+        points: points.map((p) => ({ t: p.t, v: p.v / base })),
+      });
+    });
+    specs.forEach((spec) => {
+      const line = chart.addSeries(LWC.LineSeries, {
+        color: spec.color, lineWidth: spec.width, priceLineVisible: false, lastValueVisible: false,
+        priceFormat: { type: 'custom', formatter: (v) => v >= 100 ? v.toFixed(0) : v.toFixed(2) },
+      });
+      line.setData(spec.points.map((p) => ({ time: p.t / 1000, value: p.v })));
+      S.series.push({ label: spec.label, color: spec.color, line, points: spec.points });
+    });
+    el('legend').innerHTML = specs.map((s) => `<span><b style="color:${s.color}">●</b> ${esc(s.label)}</span>`).join('');
+    chart.timeScale().fitContent();
+    el('rangeNote').textContent = `${day(r.start)} → ${day(r.end)}`;
+  }
+
+  function applyRange() {
+    const r = rangeInfo(S.years);
+    if (!r) return;
+    S.range = r;
+    renderCards(r, r.nav);
+    renderYearly(r);
+    drawChart(r);
+  }
+
+  function renderSpans() {
+    const spans = new Map((S.data.spans || []).map((row) => [Number(row.years), row]));
+    document.querySelectorAll('#ranges .rv').forEach((node) => {
+      const hit = spans.get(Number(node.dataset.span));
+      node.textContent = hit ? fmtSpan(hit.total) : '';
+      node.className = 'rv' + (hit && hit.total !== null ? ' ' + sign(hit.total) : '');
+    });
+  }
+
+  document.querySelectorAll('#ranges button').forEach((btn) => {
+    btn.onclick = () => {
+      document.querySelectorAll('#ranges button').forEach((b) => b.classList.toggle('on', b === btn));
+      S.years = Number(btn.dataset.years);
+      applyRange();
+    };
+  });
+
+  el('yearly').addEventListener('click', (ev) => {
+    const button = ev.target.closest('.yr-row');
+    if (!button) return;
+    const wrapper = button.parentElement;
+    const open = !wrapper.classList.contains('open');
+    el('yearly').querySelectorAll('.yr.open').forEach((node) => {
+      node.classList.remove('open');
+      node.querySelector('.yr-row').setAttribute('aria-expanded', 'false');
+      node.querySelector('.ydetail')?.remove();
+    });
+    if (!open) return;
+    wrapper.classList.add('open');
+    button.setAttribute('aria-expanded', 'true');
+    wrapper.insertAdjacentHTML('beforeend', yearDetail(Number(button.dataset.year)));
+  });
+
+  (async () => {
+    try {
+      const resp = await fetch('api/momentum');
+      if (!resp.ok) throw new Error('HTTP ' + resp.status);
+      S.data = await resp.json();
+      (S.data.assets || []).forEach((asset, i) => { S.colors[asset.code] = COLORS[i % COLORS.length]; });
+      renderSpans();
+      applyRange();
+    } catch (err) {
+      el('legend').innerHTML = `<span class="neg">行情数据加载失败：${esc(err.message)}</span>`;
+    }
+  })();
+})();
+</script>
+{% endif %}
 </body>
 </html>

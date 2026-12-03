@@ -6,100 +6,20 @@ import math
 from datetime import datetime, timezone
 from pathlib import Path
 
+import pandas as pd
 from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
 from ..config import AppConfig, load_config
-from ..data.pipeline import data_status
+from ..data.pipeline import data_status, load_panel
 from ..data.store import read_json
 from ..execution.state import load_state
 from ..logging_setup import tail_audit
 
 TEMPLATE_DIR = Path(__file__).parent / "templates"
-
-CHART_W, CHART_H = 1120, 400
-PAD_L, PAD_R, PAD_T, PAD_B = 62, 130, 22, 34
-Y_TICKS = [1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000]
-
-
-def build_chart_svg(nav: list[dict], nav_stress: list[dict]) -> str:
-    if not nav and not nav_stress:
-        return '<p class="muted">暂无净值数据，先运行 <code>batrader backtest</code>。</p>'
-    pts_all = (nav or []) + (nav_stress or [])
-    values = [p["v"] for p in pts_all if p["v"] and p["v"] > 0]
-    if not values:
-        return '<p class="muted">净值数据异常。</p>'
-    vmax = max(values)
-    vmin = min(values)
-    vmin = max(min(vmin, 1.0), 1e-3)
-    lo = math.log10(vmin) - 0.05
-    hi = math.log10(vmax) + 0.05
-    if hi - lo < 0.5:
-        hi = lo + 0.5
-
-    times = [p["t"] for p in pts_all]
-    t0, t1 = min(times), max(times)
-    ts0 = _ts(t0)
-    ts1 = _ts(t1)
-    span = max(ts1 - ts0, 1)
-
-    def x(t: str) -> float:
-        return PAD_L + (_ts(t) - ts0) / span * (CHART_W - PAD_L - PAD_R)
-
-    def y(v: float) -> float:
-        lv = math.log10(max(v, 1e-3))
-        return PAD_T + (hi - lv) / (hi - lo) * (CHART_H - PAD_T - PAD_B)
-
-    parts: list[str] = []
-    parts.append(f'<svg viewBox="0 0 {CHART_W} {CHART_H}" class="chart" role="img" aria-label="策略净值（对数轴）">')
-    for tick in Y_TICKS:
-        if not (lo <= math.log10(tick) <= hi):
-            continue
-        yy = y(tick)
-        parts.append(f'<line x1="{PAD_L}" y1="{yy:.1f}" x2="{CHART_W - PAD_R}" y2="{yy:.1f}" class="grid"/>')
-        label = f"{tick}x" if tick > 1 else "1x"
-        parts.append(f'<text x="{PAD_L - 8}" y="{yy + 4:.1f}" class="axis" text-anchor="end">{label}</text>')
-
-    # x 轴年份刻度
-    y0, y1 = _year(t0), _year(t1)
-    for yr in range(y0, y1 + 1):
-        t = f"{yr}-01-01"
-        if _ts(t) < ts0 or _ts(t) > ts1:
-            continue
-        xx = x(t)
-        parts.append(f'<line x1="{xx:.1f}" y1="{PAD_T}" x2="{xx:.1f}" y2="{CHART_H - PAD_B}" class="grid faint"/>')
-        parts.append(f'<text x="{xx:.1f}" y="{CHART_H - PAD_B + 18}" class="axis" text-anchor="middle">{yr}</text>')
-
-    def polyline(points: list[dict], cls: str) -> None:
-        if len(points) < 2:
-            return
-        d = " ".join(f"{x(p['t']):.1f},{y(p['v']):.1f}" for p in points if p.get("v"))
-        parts.append(f'<polyline points="{d}" class="{cls}"/>')
-
-    polyline(nav_stress, "line stress")
-    polyline(nav, "line main")
-
-    # 图例
-    lx = CHART_W - PAD_R + 14
-    parts.append(f'<line x1="{lx}" y1="{PAD_T + 14}" x2="{lx + 22}" y2="{PAD_T + 14}" class="line main"/>')
-    parts.append(f'<text x="{lx + 28}" y="{PAD_T + 18}" class="legend">10bp</text>')
-    parts.append(f'<line x1="{lx}" y1="{PAD_T + 38}" x2="{lx + 22}" y2="{PAD_T + 38}" class="line stress"/>')
-    parts.append(f'<text x="{lx + 28}" y="{PAD_T + 42}" class="legend">20bp</text>')
-    parts.append(f'<text x="{lx}" y="{PAD_T + 66}" class="legend muted">对数轴</text>')
-    parts.append("</svg>")
-    return "".join(parts)
-
-
-def _ts(t: str) -> float:
-    try:
-        return datetime.fromisoformat(str(t).replace("Z", "+00:00")).timestamp()
-    except ValueError:
-        return datetime.fromisoformat(str(t)[:19]).timestamp()
-
-
-def _year(t: str) -> int:
-    return int(str(t)[:4])
+STATIC_DIR = Path(__file__).parent / "static"
 
 
 def _fmt_pct(v, digits: int = 1) -> str:
@@ -129,6 +49,137 @@ def _fmt_mult(v) -> str:
         return "—"
 
 
+def _to_ms(value) -> int | None:
+    """bar 时间（UTC，naive 字符串）→ 毫秒。前端 lightweight-charts 用秒，传 ms 便于统一。"""
+    try:
+        ts = pd.Timestamp(value)
+    except (TypeError, ValueError):
+        return None
+    if ts.tzinfo is None:
+        ts = ts.tz_localize("UTC")
+    return int(ts.timestamp() * 1000)
+
+
+def _points(nav: list[dict]) -> list[dict]:
+    out = []
+    for row in nav or []:
+        ms = _to_ms(row.get("t"))
+        value = row.get("v")
+        if ms is None or value is None:
+            continue
+        try:
+            value = float(value)
+        except (TypeError, ValueError):
+            continue
+        if value > 0 and math.isfinite(value):
+            out.append({"t": ms, "v": value})
+    return out
+
+
+def _span(nav: list[dict], years: float) -> dict:
+    """按最近 N 年截断，返回该区间的策略总收益（0 = 全部）。"""
+    if not nav:
+        return {"years": years, "total": None, "first": None, "last": None}
+    last_t = nav[-1]["t"]
+    if years:
+        cut = last_t - int(years * 365.25 * 86_400_000)
+        rows = [p for p in nav if p["t"] >= cut]
+        if not rows:
+            rows = nav[-1:]
+    else:
+        rows = nav
+    first, last = rows[0], rows[-1]
+    total = last["v"] / first["v"] - 1 if first["v"] else None
+    return {"years": years, "total": total, "first": first["t"], "last": last["t"]}
+
+
+def _asset_points(cfg: AppConfig) -> list[dict]:
+    try:
+        panel = load_panel(cfg)
+    except (RuntimeError, FileNotFoundError):
+        return []
+    if panel is None or panel.empty:
+        return []
+    out = []
+    for symbol in cfg.strategy.universe:
+        if symbol not in panel.columns:
+            continue
+        series = panel[symbol].dropna()
+        if series.empty:
+            continue
+        daily = series.resample("1D").last().dropna()
+        points = [
+            {"t": _to_ms(ts), "v": round(float(value), 8)}
+            for ts, value in daily.items()
+            if value and math.isfinite(float(value))
+        ]
+        out.append({"code": symbol, "points": points})
+    return out
+
+
+def build_momentum_payload(cfg: AppConfig, result: dict) -> dict:
+    nav10 = _points(result.get("nav") or [])
+    nav20 = _points(result.get("nav_stress") or [])
+    episodes = []
+    for e in result.get("episodes") or []:
+        episodes.append(
+            {
+                "symbol": e.get("symbol"),
+                "entry": e.get("entry_time"),
+                "exit": e.get("exit_time"),
+                "entry_ms": _to_ms(e.get("entry_time")),
+                "exit_ms": _to_ms(e.get("exit_time")) if e.get("exit_time") else None,
+                "days": e.get("days"),
+                "return": e.get("return"),
+                "open": bool(e.get("open")),
+            }
+        )
+    main = result.get("main") or {}
+    stress = result.get("stress") or {}
+    return {
+        "generated_at": result.get("generated_at"),
+        "data_source": result.get("data_source"),
+        "strategy": result.get("strategy") or {},
+        "meta": {
+            "name": cfg.strategy.name,
+            "universe": cfg.strategy.universe,
+            "interval": cfg.strategy.interval,
+            "n": cfg.strategy.n,
+            "momentum": cfg.strategy.momentum,
+            "entry": cfg.strategy.entry,
+            "exit": cfg.strategy.exit,
+            "top_k": cfg.strategy.top_k,
+            "cost_bps": cfg.strategy.cost_bps,
+            "cost_bps_stress": cfg.strategy.cost_bps_stress,
+            "oos_start": cfg.strategy.oos_start,
+            "start": main.get("first"),
+            "end": main.get("last"),
+            "years": main.get("years"),
+            "exposure": main.get("exposure"),
+            "turnover_annual": main.get("turnover_annual"),
+            "switches": main.get("switches"),
+            "trade_stats": main.get("trade_stats"),
+            "oos": main.get("oos"),
+            "total": main.get("total"),
+            "cagr": main.get("cagr"),
+            "mdd": main.get("mdd"),
+            "sharpe": main.get("sharpe"),
+            "calmar": main.get("calmar"),
+            "wealth": main.get("wealth"),
+            "wealth_stress": stress.get("wealth"),
+        },
+        "spans": [
+            {**_span(nav10, y), "total_stress": _span(nav20, y)["total"]}
+            for y in (1, 3, 5, 0)
+        ],
+        "nav": nav10,
+        "nav_stress": nav20,
+        "assets": _asset_points(cfg),
+        "episodes": episodes,
+        "signal": result.get("signal") or {},
+    }
+
+
 def create_app(cfg: AppConfig | None = None) -> FastAPI:
     cfg = cfg or load_config()
     app = FastAPI(title="baTrader", docs_url=None, redoc_url=None)
@@ -136,6 +187,8 @@ def create_app(cfg: AppConfig | None = None) -> FastAPI:
     templates.env.filters["pct"] = _fmt_pct
     templates.env.filters["num"] = _fmt_num
     templates.env.filters["mult"] = _fmt_mult
+    if STATIC_DIR.exists():
+        app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
     def load_result() -> dict:
         return read_json(cfg.data.backtest_dir / "result.json", default={}) or {}
@@ -147,6 +200,10 @@ def create_app(cfg: AppConfig | None = None) -> FastAPI:
     @app.get("/api/result")
     def api_result():
         return JSONResponse(load_result())
+
+    @app.get("/api/momentum")
+    def api_momentum():
+        return JSONResponse(build_momentum_payload(cfg, load_result()))
 
     @app.get("/api/audit")
     def api_audit(limit: int = 100):
@@ -161,22 +218,19 @@ def create_app(cfg: AppConfig | None = None) -> FastAPI:
 
         main = result.get("main") or {}
         stress = result.get("stress") or {}
-        years = sorted(set((main.get("yearly") or {}).keys()) | set((stress.get("yearly") or {}).keys()))
-        chart = build_chart_svg(result.get("nav") or [], result.get("nav_stress") or [])
-
-        episodes = (result.get("episodes") or [])[::-1][:20]
-        for e in episodes:
-            e["return_pct"] = _fmt_pct(e.get("return"), 2)
 
         signal = result.get("signal") or {}
-        for r in signal.get("rows", []):
+        target = set(signal.get("target") or [])
+        rows = signal.get("rows") or []
+        max_abs = max((abs(r.get("momentum") or 0) for r in rows), default=0.0) or 1.0
+        for r in rows:
             r["mom_pct"] = _fmt_pct(r.get("momentum"), 2)
+            r["bar_pct"] = abs(r.get("momentum") or 0) / max_abs * 100
+            r["in_target"] = r.get("symbol") in target
 
         paper = load_state(cfg.data.state_dir / "paper_state.json")
         last_prices = {}
         try:
-            from ..data.pipeline import load_panel
-
             panel = load_panel(cfg)
             if not panel.empty:
                 last = panel.index[-1]
@@ -233,13 +287,10 @@ def create_app(cfg: AppConfig | None = None) -> FastAPI:
                 "has_result": bool(result),
                 "main": main,
                 "stress": stress,
-                "years": years,
-                "chart_svg": chart,
                 "status": status,
                 "validation": (validation.get("symbols") or {}),
                 "validation_at": validation.get("generated_at"),
                 "audit": audit,
-                "episodes": episodes,
                 "signal": signal,
                 "paper": paper_view,
                 "live": live_view,
