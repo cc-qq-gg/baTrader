@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import time
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from decimal import ROUND_DOWN, Decimal
 from typing import Callable
 
@@ -257,6 +258,21 @@ class BinanceExchange:
         panel = pd.concat(series, axis=1).sort_index()
         panel = panel[~panel.index.duplicated(keep="last")]
         return panel
+
+    def server_now(self) -> datetime:
+        """交易所服务器时间（UTC naive）。本地时钟可能快于交易所，收盘判定必须用它。"""
+        local = datetime.now(timezone.utc).replace(tzinfo=None)
+        try:
+            client = self._ensure_data()
+            fetch_time = getattr(client, "fetch_time", None)
+            if fetch_time is None:
+                return local
+            ms = self._retry(fetch_time, "fetch_time")
+            return pd.Timestamp(int(ms), unit="ms").to_pydatetime()
+        except Exception as exc:  # noqa: BLE001 - 时间接口失败不应阻断交易，退回本机时钟
+            if self.audit:
+                self.audit.event("exchange", "clock_fallback", error=str(exc))
+            return local
 
     # ---------- account & orders ----------
 

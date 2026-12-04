@@ -76,7 +76,7 @@ class LiveEngine:
             self._audit("execution", "skip", reason="kill_switch", detail=reason)
             return StepResult(skipped=True, reason=f"kill_switch:{reason}")
 
-        now = now or _now()
+        now = now or self._clock()
         if getattr(now, "tzinfo", None) is not None:
             now = now.replace(tzinfo=None)
         try:
@@ -185,7 +185,7 @@ class LiveEngine:
     def reconcile(self) -> dict:
         st = self.load()
         panel = self._fetch_panel()
-        panel = self._closed_only(panel.sort_index(), _now())
+        panel = self._closed_only(panel.sort_index(), self._clock())
         if panel.empty:
             raise ExchangeError("无可用行情，无法估值对账")
         prices = self._prices(panel, panel.index[-1])
@@ -212,7 +212,7 @@ class LiveEngine:
 
     def sync(self) -> dict:
         panel = self._fetch_panel()
-        panel = self._closed_only(panel.sort_index(), _now())
+        panel = self._closed_only(panel.sort_index(), self._clock())
         if panel.empty:
             raise ExchangeError("无可用行情，无法估值同步")
         prices = self._prices(panel, panel.index[-1])
@@ -421,6 +421,16 @@ class LiveEngine:
             return recent
         merged = pd.concat([local, recent])
         return merged[~merged.index.duplicated(keep="last")].sort_index()
+
+    def _clock(self) -> datetime:
+        """收盘判定基准时钟：优先交易所服务器时间，拿不到才退回本机 UTC。"""
+        if self.exchange is not None:
+            try:
+                now = self.exchange.server_now()
+                return now.replace(tzinfo=None) if now.tzinfo is not None else now
+            except Exception as exc:  # noqa: BLE001 - 时钟接口异常不阻断主流程
+                self._audit("execution", "clock_fallback", error=str(exc))
+        return _now()
 
     def _closed_only(self, panel: pd.DataFrame, now: datetime) -> pd.DataFrame:
         step = pd.Timedelta(milliseconds=interval_ms(self.cfg.strategy.interval))

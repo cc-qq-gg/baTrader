@@ -34,7 +34,9 @@ uv run batrader serve             # http://127.0.0.1:8770/ 本地看板
 - **币种显隐**：点击图例中的币种切换该曲线显示/隐藏，切区间后保持。
 - **数据新鲜度**：页面与 `/api/momentum` 均 `Cache-Control: no-store`；页面顶部标注
   最新 K 线时间与回测生成时间，信号按最新已收盘 bar 实时计算（无需重跑回测）。
-  Binance Vision 日包次日才发布，`fetch` 默认用公共 REST 补最新已收盘 bar。
+  Binance Vision 日包次日才发布，`fetch` 默认用公共 REST 补最新已收盘 bar；
+  只接收 `closeTime < 交易所 serverTime` 的 bar（本机时钟偏差不会带进未收盘 bar），
+  对照结果写入清单 `rest_asof`。
 - **年度收益**：右侧年度条，点年份展开该年交易段（入场/出场/标的/持有/收益）。
 - **保留**：当前信号（动量排行条 + 目标仓位）、纸面账户、实盘账户（待确认订单、
   对账漂移）、数据健康与审计流水。
@@ -95,6 +97,9 @@ uv run batrader live-state            # 查看实盘本地状态 JSON
 - **密钥分离**：`config/secrets.toml` 不入库；缺密钥时非 dry-run 直接报配置错误。
 - **只交易最近一根已收盘 bar**：未收盘 bar 丢弃；停机错过多个 bar 时只处理最新一根
   （`live_skip_bars` 审计），不补历史信号。
+- **收盘判定用交易所时钟**：`/api/v3/time`（ccxt `fetch_time`）的 `serverTime` 是唯一
+  基准，bar 的 `closeTime` 必须严格小于服务器时间才算收盘；本机时钟快几秒也不会把
+  还在更新的整点 bar 当成收盘 bar。时间接口失败才退回本机 UTC，并写 `clock_fallback` 审计。
 - **幂等下单**：`clientOrderId = bt + sha1(bar|symbol|side)[:24]`；重试/重启先按
   clientOrderId 查回已有订单，不重复下单。
 - **成交确认与部分成交**：市价单轮询至 `closed` 或 `live_order_timeout_seconds`；

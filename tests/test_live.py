@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from datetime import datetime
 
 import numpy as np
 import pandas as pd
@@ -88,9 +89,15 @@ class FakeClient:
         self.partial = partial
         self.release = False
         self.release_polls = 0
+        self.server_time: pd.Timestamp | None = None
 
     def _sym(self, ccxt_symbol: str) -> str:
         return ccxt_symbol.replace("/", "")
+
+    def fetch_time(self):
+        if self.server_time is None:
+            raise RuntimeError("no server time")
+        return int(self.server_time.timestamp() * 1000)
 
     def load_markets(self):
         return MARKETS
@@ -326,6 +333,36 @@ def test_unclosed_bar_is_ignored(tmp_path):
     assert res.processed == 1
     st = engine.load()
     assert st.last_bar == str(panel.index[-2])
+
+
+def test_live_uses_exchange_clock_when_local_is_ahead(tmp_path, monkeypatch):
+    """本机快于交易所：不能因为本机已过整点就把未收盘的末根 bar 当收盘。"""
+    cfg = _cfg(tmp_path)
+    panel = _panel()
+    client = FakeClient(panel)
+    client.server_time = panel.index[-1] + pd.Timedelta(hours=1)  # 交易所仍在末根 bar 内
+    monkeypatch.setattr("batrader.execution.live._now", lambda: datetime(2026, 1, 1))
+    engine = _engine(cfg, client)
+
+    res = engine.step(panel)
+
+    assert res.processed == 1
+    assert engine.load().last_bar == str(panel.index[-2])
+
+
+def test_live_accepts_closed_bar_when_local_is_behind(tmp_path, monkeypatch):
+    """本机慢于交易所：交易所已收盘的 bar 不应被本机时钟漏掉。"""
+    cfg = _cfg(tmp_path)
+    panel = _panel()
+    client = FakeClient(panel)
+    client.server_time = panel.index[-1] + pd.Timedelta(hours=5)  # 交易所已收盘
+    monkeypatch.setattr("batrader.execution.live._now", lambda: datetime(2024, 1, 1))
+    engine = _engine(cfg, client)
+
+    res = engine.step(panel)
+
+    assert res.processed == 1
+    assert engine.load().last_bar == str(panel.index[-1])
 
 
 def test_live_only_processes_latest_missed_bar(tmp_path):

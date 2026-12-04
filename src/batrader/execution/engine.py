@@ -5,13 +5,14 @@ from __future__ import annotations
 import hashlib
 import json
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pandas as pd
 
 from ..config import AppConfig
 from ..data.pipeline import load_panel
+from ..data.validate import interval_ms
 from ..logging_setup import AuditLog
 from ..strategy.momentum import compute_momentum, compute_weights
 from .broker import Fill, PaperBroker
@@ -86,6 +87,10 @@ class PaperEngine:
             self._audit("execution", "skip", reason="kill_switch", detail=reason)
             return StepResult(skipped=True, reason=f"kill_switch:{reason}")
 
+        now = now or _now()
+        if getattr(now, "tzinfo", None) is not None:
+            now = now.replace(tzinfo=None)
+
         panel = panel if panel is not None else load_panel(self.cfg)
         if panel.empty:
             return StepResult(skipped=True, reason="no_data")
@@ -93,7 +98,9 @@ class PaperEngine:
 
         last_bar = panel.index[-1]
         if check_staleness:
-            age_h = (_now() - last_bar.to_pydatetime()).total_seconds() / 3600
+            # 从 bar 收盘时刻算起：末根 bar 收盘后才算“可交易的最新数据”
+            close_at = last_bar.to_pydatetime() + timedelta(milliseconds=interval_ms(self.cfg.strategy.interval))
+            age_h = (now - close_at).total_seconds() / 3600
             if age_h > self.cfg.data.max_staleness_hours:
                 self._audit("execution", "skip", reason="stale_data", last_bar=str(last_bar), age_hours=round(age_h, 2))
                 return StepResult(skipped=True, reason=f"stale_data:{age_h:.1f}h")

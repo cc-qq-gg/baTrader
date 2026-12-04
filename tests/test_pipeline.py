@@ -44,9 +44,17 @@ def _cfg(tmp_path):
     return load_config(path)
 
 
-def _bar(ts: str, close: float) -> list:
-    ms = int(pd.Timestamp(ts).value // 1_000_000)
-    return [ms, close, close, close, close, 1.0, ms, 0, 0, 0, 0, 0]
+STEP_MS = 4 * 3600 * 1000
+
+
+def _ms(ts: str) -> int:
+    return int(pd.Timestamp(ts).value // 1_000_000)
+
+
+def _bar(ts: str, close: float, *, step_ms: int = STEP_MS) -> list:
+    ms = _ms(ts)
+    # closeTime = open + 周期 - 1ms，与 Binance REST 一致
+    return [ms, close, close, close, close, 1.0, ms + step_ms - 1, 0, 0, 0, 0, 0]
 
 
 class _Resp:
@@ -61,15 +69,20 @@ class _Resp:
 
 
 class _Client:
-    def __init__(self, payload=None, error: Exception | None = None):
-        self.payload = payload or []
+    def __init__(self, payload=None, error: Exception | None = None, server_ms: int | None = None):
+        self.payload = payload if payload is not None else []
         self.error = error
+        self.server_ms = server_ms
         self.calls: list[dict] = []
 
     def get(self, url, params=None):
         self.calls.append({"url": url, "params": params})
         if self.error is not None:
             raise self.error
+        if url.endswith("/api/v3/time"):
+            if self.server_ms is None:
+                raise RuntimeError("no /time")
+            return _Resp({"serverTime": self.server_ms})
         return _Resp(self.payload)
 
 
@@ -116,7 +129,44 @@ def test_fetch_recent_appends_only_closed_new_bars(tmp_path):
     assert pd.Timestamp(manifest["rest_last"]) == pd.Timestamp("2026-12-03 20:00")
     assert pd.Timestamp(manifest["last"]) == pd.Timestamp("2026-12-03 20:00")
     assert manifest["source"] == "vision"
-    assert client.calls[0]["params"]["symbol"] == "BTCUSDT"
+    assert any(
+        c["params"] and c["params"].get("symbol") == "BTCUSDT"
+        for c in client.calls
+    )
+
+
+def test_fetch_recent_ignores_in_progress_bar_when_local_clock_ahead(tmp_path):
+    """本机比交易所快：按本机 00:30 会把 20:00 bar 当收盘，交易所时钟仍在该 bar 内。"""
+    cfg = _cfg(tmp_path)
+    _seed(cfg, [("2026-12-02 20:00", 1.0)])
+    client = _Client(
+        [_bar("2026-12-03 20:00", 5.0)],  # closeTime 23:59:59.999
+        server_ms=_ms("2026-12-03 23:30"),
+    )
+
+    report = pipeline.fetch_recent(
+        cfg, audit=_audit(tmp_path), client=client, now=datetime(2026, 12, 4, 0, 30)
+    )
+
+    assert report["BTCUSDT"]["ok"] and report["BTCUSDT"]["rest_rows"] == 0
+    assert pd.Timestamp(report["BTCUSDT"]["asof"]) == pd.Timestamp("2026-12-03 23:30")
+
+
+def test_fetch_recent_accepts_closed_bar_when_local_clock_behind(tmp_path):
+    """本机比交易所慢：按本机 23:00 会漏掉刚收盘的 bar，交易所时钟已过 closeTime。"""
+    cfg = _cfg(tmp_path)
+    _seed(cfg, [("2026-12-02 20:00", 1.0)])
+    client = _Client(
+        [_bar("2026-12-03 20:00", 5.0)],
+        server_ms=_ms("2026-12-04 00:00:01"),
+    )
+
+    report = pipeline.fetch_recent(
+        cfg, audit=_audit(tmp_path), client=client, now=datetime(2026, 12, 3, 23, 0)
+    )
+
+    assert report["BTCUSDT"]["ok"] and report["BTCUSDT"]["rest_rows"] == 1
+    assert pd.Timestamp(report["BTCUSDT"]["last"]) == pd.Timestamp("2026-12-03 20:00")
 
 
 def test_fetch_recent_no_new_bars_keeps_files(tmp_path):
