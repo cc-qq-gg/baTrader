@@ -79,6 +79,7 @@
   .cards .card{background:#0e1521;border:1px solid #1b2434;border-radius:9px;padding:8px 9px;box-shadow:none}
   .cards .card .k{font-size:10px}
   .cards .card .v{font-size:16px;font-weight:700;margin-top:2px;font-variant-numeric:tabular-nums}
+  @media(min-width:520px){.cards{grid-template-columns:repeat(3,minmax(0,1fr))}}
 
   /* 主区：移动端单列（图在前、年度在后） */
   .mom{display:grid;grid-template-columns:1fr;gap:12px;margin-bottom:12px;align-items:start}
@@ -163,7 +164,7 @@
     .refresh{margin-left:0}
     details.kpi{padding:12px 16px}
     details.kpi summary .hint{display:inline;margin-left:10px;margin-top:0}
-    .cards{grid-template-columns:repeat(auto-fit,minmax(118px,1fr));gap:10px}
+    .cards{grid-template-columns:repeat(4,minmax(0,1fr));gap:10px}
     .cards .card{padding:9px 11px}
     .cards .card .v{font-size:17px}
     .mom{grid-template-columns:minmax(0,1fr) 340px;gap:16px}
