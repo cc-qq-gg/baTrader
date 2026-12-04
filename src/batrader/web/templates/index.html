@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>baTrader · {{ cfg.strategy.name }}</title>
 <style>
   :root{
@@ -11,119 +11,177 @@
     --teal:#2dd4bf; --amber:#f5b84b; --red:#f87171; --green:#4ade80; --blue:#7aa2f7;
   }
   *{box-sizing:border-box}
-  body{margin:0;background:radial-gradient(1200px 600px at 15% -10%,#16233a 0%,var(--bg) 55%);
-       color:var(--text);font:14px/1.55 -apple-system,BlinkMacSystemFont,"SF Pro SC","PingFang SC","Helvetica Neue",Arial,sans-serif;
+  html{-webkit-text-size-adjust:100%}
+  body{margin:0;background:radial-gradient(900px 460px at 15% -10%,#16233a 0%,var(--bg) 55%);
+       color:var(--text);font:13.5px/1.55 -apple-system,BlinkMacSystemFont,"SF Pro SC","PingFang SC","Helvetica Neue",Arial,sans-serif;
        -webkit-font-smoothing:antialiased}
   a{color:var(--teal);text-decoration:none}
-  code{background:#0c1421;border:1px solid var(--line);border-radius:5px;padding:1px 6px;font-size:12px;color:#9fd6ff}
-  .wrap{max-width:1280px;margin:0 auto;padding:26px 22px 60px}
-  .spacer{flex:1}
-  header.top{display:flex;flex-wrap:wrap;gap:14px;align-items:flex-end;justify-content:space-between;margin-bottom:18px}
-  h1{font-size:24px;margin:0;letter-spacing:.2px}
-  h1 .sub{font-size:13px;color:var(--muted);font-weight:400;margin-left:10px}
-  .badges{display:flex;gap:8px;flex-wrap:wrap}
-  .badge{font-size:12px;padding:3px 10px;border-radius:999px;border:1px solid var(--line);background:var(--panel);color:var(--muted)}
+  code{background:#0c1421;border:1px solid var(--line);border-radius:5px;padding:1px 5px;font-size:11.5px;color:#9fd6ff}
+  .wrap{max-width:1280px;margin:0 auto;padding:16px 12px 64px}
+
+  /* 头部：移动端竖排，桌面横排 */
+  header.top{display:flex;flex-direction:column;gap:10px;margin-bottom:14px}
+  h1{font-size:19px;line-height:1.3;margin:0;letter-spacing:.2px}
+  h1 .sub{display:block;margin-top:4px;font-size:11.5px;color:var(--muted);font-weight:400}
+  .badges{display:flex;gap:6px;flex-wrap:wrap}
+  .badge{font-size:11px;padding:2px 8px;border-radius:999px;border:1px solid var(--line);background:var(--panel);color:var(--muted)}
   .badge.on{color:var(--teal);border-color:#1f4f4a;background:#0f2422}
   .badge.warn{color:var(--amber);border-color:#4a3a17;background:#241d0f}
   .badge.err{color:var(--red);border-color:#4d2121;background:#241012}
-  .grid{display:grid;gap:16px}
-  @media(max-width:900px){ #bottomGrid{grid-template-columns:1fr !important} }
+
+  .grid{display:grid;gap:12px}
   .card{background:linear-gradient(180deg,var(--panel2),var(--panel));border:1px solid var(--line);
-        border-radius:14px;padding:16px 18px;box-shadow:0 8px 26px rgba(0,0,0,.22)}
-  .card h2{font-size:12px;letter-spacing:.12em;text-transform:uppercase;color:var(--muted);margin:0;font-weight:600}
+        border-radius:12px;padding:12px 13px;box-shadow:0 6px 20px rgba(0,0,0,.2)}
+  .card h2{font-size:11.5px;letter-spacing:.12em;text-transform:uppercase;color:var(--muted);margin:0 0 10px;font-weight:600}
   .pos{color:var(--green)} .neg{color:var(--red)} .teal{color:var(--teal)} .amber{color:var(--amber)}
-  table{width:100%;border-collapse:collapse;font-size:13px}
-  th,td{padding:7px 9px;border-bottom:1px solid #1b2434;text-align:right;font-variant-numeric:tabular-nums}
-  th:first-child,td:first-child{text-align:left}
-  th{font-size:11px;color:var(--dim);font-weight:600;text-transform:uppercase;letter-spacing:.05em}
-  tbody tr:hover{background:#131c2a}
   .muted{color:var(--muted)} .small{font-size:12px} .tiny{font-size:11px}
-  .note{border-left:3px solid #2b3b52;padding:8px 12px;background:#0e1521;border-radius:0 10px 10px 0;color:var(--muted);font-size:12.5px}
+  .note{border-left:3px solid #2b3b52;padding:7px 10px;background:#0e1521;border-radius:0 10px 10px 0;color:var(--muted);font-size:12px}
   .pill{display:inline-block;padding:1px 8px;border-radius:999px;font-size:11px;border:1px solid var(--line);color:var(--muted)}
   .pill.sym{color:var(--blue);border-color:#26385c;background:#0f1828}
   .pill.cash{color:var(--muted)}
-  .issue{font-size:12px;padding:6px 9px;border-radius:8px;background:#0e1521;border:1px solid #1b2434}
+  .issue{font-size:11.5px;padding:6px 9px;border-radius:8px;background:#0e1521;border:1px solid #1b2434}
   .issue.error{border-color:#4d2121;color:#ffb4b4}
   .issue.warn{border-color:#4a3a17;color:#ffd996}
-  .mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;overflow-wrap:anywhere}
-  td,th{overflow-wrap:anywhere}
+  .mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11.5px;overflow-wrap:anywhere}
   details summary{cursor:pointer;color:var(--muted);font-size:12px}
-  footer{margin-top:26px;color:var(--dim);font-size:12px}
-  .mb16{margin-bottom:16px}
+  footer{margin-top:20px;color:var(--dim);font-size:11.5px}
+  .mb16{margin-bottom:12px}
 
-  /* 区间按钮：按钮内嵌该区间收益，切换不占额外版面 */
-  .toolbar{display:flex;flex-wrap:wrap;align-items:center;gap:10px;margin-bottom:14px}
-  .k{font-size:11px;color:var(--dim);letter-spacing:.05em;text-transform:uppercase}
-  .chips{display:flex;gap:6px;flex-wrap:wrap}
-  .chips button{background:var(--panel);border:1px solid var(--line);color:var(--text);
-    border-radius:9px;padding:5px 10px;font-size:12.5px;cursor:pointer;min-width:64px;font-family:inherit}
+  table{width:100%;border-collapse:collapse;font-size:12px}
+  th,td{padding:6px 7px;border-bottom:1px solid #1b2434;text-align:right;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+  th:first-child,td:first-child{text-align:left}
+  th{font-size:10.5px;color:var(--dim);font-weight:600;text-transform:uppercase;letter-spacing:.05em}
+  tbody tr:hover{background:#131c2a}
+  .tablewrap{overflow-x:auto;-webkit-overflow-scrolling:touch}
+
+  /* 工具栏：区间按钮可横向滚动，刷新靠右 */
+  .toolbar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:12px}
+  .k{font-size:10.5px;color:var(--dim);letter-spacing:.05em;text-transform:uppercase}
+  .chips{display:flex;gap:6px;overflow-x:auto;-webkit-overflow-scrolling:touch;padding:1px 1px 3px;flex:1 1 100%;scrollbar-width:none}
+  .chips::-webkit-scrollbar{display:none}
+  .chips button{flex:0 0 auto;min-width:72px;background:var(--panel);border:1px solid var(--line);color:var(--text);
+    border-radius:9px;padding:5px 9px;font-size:12px;cursor:pointer;font-family:inherit}
   .chips button:hover{border-color:#34445f}
   .chips button.on{border-color:#1f4f4a;background:#0f2422;color:var(--teal)}
   .chips button .rv{display:block;font-size:10.5px;line-height:1.2;color:var(--dim);margin-top:1px}
   .chips button .rv.pos{color:var(--green)} .chips button .rv.neg{color:var(--red)}
+  .refresh{flex:0 0 auto;margin-left:auto;background:#0e1521;border:1px solid var(--line);color:var(--muted);
+    border-radius:9px;padding:6px 10px;font-size:11.5px;font-family:inherit;cursor:pointer}
+  .refresh:hover{border-color:#34445f;color:var(--text)}
+  .refresh[disabled]{opacity:.5;cursor:default}
+  .range-note{flex:1 1 100%;font-size:11px;color:var(--dim)}
 
-  /* 指标卡：默认收起，摘要行给关键三项 */
-  details.kpi{padding:12px 16px}
-  details.kpi summary{color:var(--text);font-size:13px;font-weight:600;letter-spacing:.04em}
-  details.kpi summary .hint{color:var(--muted);font-weight:400;margin-left:10px;font-size:12px}
-  .cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(118px,1fr));gap:10px;margin-top:12px}
-  .cards .card{background:#0e1521;border:1px solid #1b2434;border-radius:10px;padding:9px 11px;box-shadow:none}
-  .cards .card .k{font-size:10.5px}
-  .cards .card .v{font-size:17px;font-weight:700;margin-top:2px;font-variant-numeric:tabular-nums}
+  /* 指标卡：移动端两列，默认收起 */
+  details.kpi{padding:10px 12px}
+  details.kpi summary{color:var(--text);font-size:12.5px;font-weight:600;letter-spacing:.03em}
+  details.kpi summary .hint{display:block;color:var(--muted);font-weight:400;margin-top:3px;font-size:11px}
+  .cards{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin-top:10px}
+  .cards .card{background:#0e1521;border:1px solid #1b2434;border-radius:9px;padding:8px 9px;box-shadow:none}
+  .cards .card .k{font-size:10px}
+  .cards .card .v{font-size:16px;font-weight:700;margin-top:2px;font-variant-numeric:tabular-nums}
 
-  /* 主区：图左、年度右；窄屏单列 */
-  .mom{grid-template-columns:minmax(0,1fr) 340px;margin-bottom:16px;align-items:start}
-  @media(max-width:980px){.mom{grid-template-columns:1fr}}
-  .chart-card{padding:14px 16px 10px;position:relative}
-  .chart-head{display:flex;flex-wrap:wrap;align-items:baseline;gap:10px;margin-bottom:8px}
-  .chart-box{height:460px;width:100%}
-  @media(max-width:640px){.chart-box{height:360px}}
-  .legend{font-size:12px;color:var(--muted);display:flex;flex-wrap:wrap;gap:10px}
+  /* 主区：移动端单列（图在前、年度在后） */
+  .mom{display:grid;grid-template-columns:1fr;gap:12px;margin-bottom:12px;align-items:start}
+  .chart-card{padding:10px 10px 4px;position:relative}
+  .chart-head{display:flex;flex-direction:column;gap:6px;margin-bottom:6px}
+  .ch-head-row{display:flex;align-items:baseline;gap:8px;flex-wrap:wrap}
+  .chart-head h2{margin:0}
+  .holdline{display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-size:11px;color:var(--dim)}
+  .hold{display:inline-block;padding:1px 8px;border-radius:999px;border:1px solid #1f4f4a;background:#0f2422;
+    color:var(--teal);font-size:11px;font-variant-numeric:tabular-nums}
+  .hold.cash{color:var(--muted);border-color:var(--line);background:var(--panel)}
+  .fresh{margin-left:auto;font-size:10px;color:var(--dim);text-align:right}
+  .legend{display:flex;gap:8px;flex-wrap:wrap;font-size:11px;color:var(--muted)}
+  .lg{display:inline-flex;align-items:center;gap:4px;padding:0;border:0;background:none;color:inherit;font:inherit}
+  button.lg{cursor:pointer}
+  button.lg.off{opacity:.32;text-decoration:line-through}
+  button.lg:hover{color:var(--text)}
+  .chart-box{height:380px;width:100%}
   .tip{position:absolute;pointer-events:none;background:#0b111c;border:1px solid #2a3750;border-radius:8px;
-    padding:6px 9px;font-size:11.5px;color:var(--text);box-shadow:0 8px 20px rgba(0,0,0,.4);z-index:5;white-space:nowrap}
+    padding:5px 8px;font-size:11px;color:var(--text);box-shadow:0 8px 20px rgba(0,0,0,.4);z-index:5;
+    white-space:nowrap;max-width:calc(100% - 16px)}
   .tip .t{color:var(--muted);margin-bottom:2px}
   .tip .v{font-variant-numeric:tabular-nums}
-  .side{padding:14px 16px}
+
+  .side{padding:12px 13px}
   .panel-head{display:flex;align-items:baseline;justify-content:space-between;gap:8px;margin-bottom:8px}
-  .panel-head b{font-size:13px}
-  .panel-head .hint{font-size:11px;color:var(--dim)}
-  .yearly{max-height:430px;overflow:auto;padding-right:2px}
+  .panel-head b{font-size:12.5px}
+  .panel-head .hint{font-size:10.5px;color:var(--dim)}
+  .yearly{max-height:none}
   .yr{margin-bottom:2px}
-  .yr-row{display:grid;grid-template-columns:44px minmax(0,1fr) 74px;grid-template-areas:"y bar v" "m m m";
-    gap:2px 8px;width:100%;background:none;border:0;border-radius:7px;padding:5px 4px;cursor:pointer;
+  .yr-row{display:grid;grid-template-columns:40px minmax(0,1fr) 62px;grid-template-areas:"y bar v" "m m m";
+    gap:2px 8px;width:100%;background:none;border:0;border-radius:7px;padding:5px 3px;cursor:pointer;
     color:var(--text);font:inherit;text-align:left}
   .yr-row:hover{background:#131c2a}
   .yr-y{grid-area:y;color:var(--muted);font-variant-numeric:tabular-nums}
-  .yr-bar{grid-area:bar;align-self:center;height:7px;background:#151f2e;border-radius:4px;overflow:hidden}
+  .yr-bar{grid-area:bar;align-self:center;height:6px;background:#151f2e;border-radius:4px;overflow:hidden}
   .yr-bar i{display:block;height:100%;background:rgba(74,222,128,.55);border-radius:4px}
   .yr-bar i.down{background:rgba(248,113,113,.55)}
-  .yr-v{grid-area:v;text-align:right;font-variant-numeric:tabular-nums}
-  .yr-meta{grid-area:m;color:var(--dim);font-size:10.5px}
-  .ydetail{padding:2px 4px 8px 52px}
-  .ydetail table{font-size:12px}
-  .ydetail .empty{color:var(--dim);font-size:12px}
-  .side details.stats{margin-top:12px}
-  .side details.stats .kv{display:grid;grid-template-columns:repeat(2,1fr);gap:8px;margin-top:8px}
-  .side details.stats .kv div{background:#0e1521;border:1px solid #1b2434;border-radius:8px;padding:6px 8px}
-  .side details.stats .kv .k{font-size:10.5px;color:var(--dim)}
-  .side details.stats .kv .v{font-weight:600;font-variant-numeric:tabular-nums}
+  .yr-v{grid-area:v;text-align:right;font-variant-numeric:tabular-nums;font-size:12px}
+  .yr-meta{grid-area:m;color:var(--dim);font-size:10px}
+  .ydetail{padding:2px 2px 8px}
+  .ydetail table{font-size:11px}
+  .ydetail .empty{color:var(--dim);font-size:11.5px}
+  .side details.stats{margin-top:10px}
+  .side details.stats .kv{margin-top:8px}
 
   /* 动量排行条 */
-  .momlist{display:flex;flex-direction:column;gap:8px;margin-top:4px}
-  .momrow{display:grid;grid-template-columns:26px 92px minmax(0,1fr) 66px 54px;align-items:center;gap:10px;
-    padding:6px 8px;border-radius:9px;border:1px solid transparent}
+  .momlist{display:flex;flex-direction:column;gap:7px;margin-top:2px}
+  .momrow{display:grid;grid-template-columns:22px 76px minmax(0,1fr) 58px 42px;align-items:center;gap:8px;
+    padding:5px 6px;border-radius:8px;border:1px solid transparent}
   .momrow.target{border-color:#1f4f4a;background:#0f1d1c}
   .momrank{color:var(--dim);font-variant-numeric:tabular-nums;text-align:center}
-  .momsym{color:var(--blue);font-size:12.5px}
-  .momtrack{height:9px;background:#151f2e;border-radius:5px;overflow:hidden}
+  .momsym{color:var(--blue);font-size:12px}
+  .momtrack{height:8px;background:#151f2e;border-radius:5px;overflow:hidden}
   .momtrack i{display:block;height:100%;border-radius:5px;background:rgba(74,222,128,.65)}
   .momtrack i.down{background:rgba(248,113,113,.65)}
-  .momval{text-align:right;font-variant-numeric:tabular-nums}
-  .momw{text-align:right;font-size:11px;color:var(--dim)}
-  .kv{display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:10px}
-  .kv div{background:#0e1521;border:1px solid #1b2434;border-radius:10px;padding:9px 11px}
-  .kv .k{font-size:11px;color:var(--dim);letter-spacing:.04em}
-  .kv .v{font-size:15px;font-weight:600;margin-top:2px}
+  .momval{text-align:right;font-variant-numeric:tabular-nums;font-size:12px}
+  .momw{text-align:right;font-size:10.5px;color:var(--dim)}
+
+  .kv{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+  .kv div{background:#0e1521;border:1px solid #1b2434;border-radius:9px;padding:8px 9px}
+  .kv .k{font-size:10.5px;color:var(--dim);letter-spacing:.04em}
+  .kv .v{font-size:14px;font-weight:600;margin-top:2px}
+
+  #bottomGrid{grid-template-columns:1fr}
+
+  /* 桌面：≥760px 切双列与更大图表 */
+  @media(min-width:760px){
+    body{font-size:14px}
+    .wrap{padding:26px 22px 60px}
+    header.top{flex-direction:row;align-items:flex-end;justify-content:space-between}
+    h1{font-size:24px}
+    h1 .sub{display:inline;margin:0 0 0 10px;font-size:13px}
+    .grid{gap:16px}
+    .card{padding:16px 18px;border-radius:14px}
+    .tablewrap{overflow-x:visible}
+    table{font-size:13px}
+    th,td{padding:7px 9px}
+    .toolbar{flex-wrap:nowrap}
+    .chips{flex:0 1 auto;flex-wrap:wrap;overflow:visible}
+    .range-note{flex:0 1 auto;margin-left:auto}
+    .refresh{margin-left:0}
+    details.kpi{padding:12px 16px}
+    details.kpi summary .hint{display:inline;margin-left:10px;margin-top:0}
+    .cards{grid-template-columns:repeat(auto-fit,minmax(118px,1fr));gap:10px}
+    .cards .card{padding:9px 11px}
+    .cards .card .v{font-size:17px}
+    .mom{grid-template-columns:minmax(0,1fr) 340px;gap:16px}
+    .chart-card{padding:14px 16px 8px}
+    .chart-head{gap:8px;margin-bottom:8px}
+    .chart-box{height:520px}
+    .yearly{max-height:480px;overflow:auto;padding-right:2px}
+    .yr-row{grid-template-columns:44px minmax(0,1fr) 74px;padding:5px 4px}
+    .yr-v{font-size:13px}
+    .yr-meta{font-size:10.5px}
+    .ydetail{padding:2px 4px 8px 52px}
+    .ydetail table{font-size:12px}
+    .momrow{grid-template-columns:26px 92px minmax(0,1fr) 66px 54px;gap:10px;padding:6px 8px}
+    .kv{grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:10px}
+    .kv .v{font-size:15px}
+    #bottomGrid{grid-template-columns:1fr 1fr}
+    footer{margin-top:26px;font-size:12px}
+  }
 </style>
 </head>
 <body>
@@ -132,15 +190,15 @@
   <header class="top">
     <div>
       <h1>{{ cfg.strategy.name }}<span class="sub">{{ cfg.strategy.interval }} · 价格/MA{{ cfg.strategy.n }} · 前 {{ cfg.strategy.top_k }} 名 · 开仓 &gt;{{ (cfg.strategy.entry*100)|round(1) }}% · 平仓 &lt;{{ (cfg.strategy.exit*100)|round(1) }}%</span></h1>
-      <div class="tiny muted" style="margin-top:6px">
-        {{ cfg.strategy.universe|join(' / ') }} · Binance Vision 4h 现货 · {{ now }}
+      <div class="tiny muted" style="margin-top:5px">
+        {{ cfg.strategy.universe|join(' / ') }} · Binance Vision 4h 现货{% if data_last %} · 数据截至 {{ data_last[:16] }}{% endif %} · {{ now }}
       </div>
     </div>
     <div class="badges">
       <span class="badge on">{{ cfg.execution.mode|upper }} 模式</span>
       {% if cfg.execution.testnet %}<span class="badge">testnet</span>{% endif %}
       {% if has_result %}
-        <span class="badge on">回测 {{ result.generated_at }}</span>
+        <span class="badge on">回测 {{ (result.generated_at or '')[:16]|replace('T', ' ') }}</span>
       {% else %}
         <span class="badge warn">尚无回测结果</span>
       {% endif %}
@@ -163,8 +221,8 @@
       <button data-years="{{ yrs }}"{% if yrs == 0 %} class="on"{% endif %}><span>{{ label }}</span><span class="rv" data-span="{{ yrs }}"></span></button>
       {% endfor %}
     </div>
-    <div class="spacer"></div>
-    <span class="tiny muted" id="rangeNote">{{ (main.first or '')[:10] }} → {{ (main.last or '')[:10] }}</span>
+    <button class="refresh" id="refresh" type="button">刷新</button>
+    <span class="range-note" id="rangeNote">{{ (main.first or '')[:10] }} → {{ (main.last or '')[:10] }}</span>
   </div>
 
   <details class="card kpi mb16" id="kpiBox">
@@ -175,12 +233,26 @@
   <div class="grid mom">
     <section class="card chart-card">
       <div class="chart-head">
-        <h2>净值曲线</h2>
-        <div class="legend" id="legend">10bp 主口径 · 20bp 压力口径 · 币种为区间起点归一</div>
+        <div class="ch-head-row">
+          <h2>净值曲线</h2>
+          <span class="tiny muted">10bp 主口径 / 20bp 压力口径 · 对数轴 · 区间起点归一 · 下方 100px 为 10bp 回撤</span>
+        </div>
+        <div class="holdline">
+          <span class="k">当前持仓</span>
+          <span id="holdings">
+            {% for r in signal.rows if r.weight and r.weight > 0 %}<span class="hold">{{ r.symbol }} {{ (r.weight*100)|round(0)|int }}%</span> {% endfor %}
+            {% if not signal.target %}<span class="hold cash">USDT 现金 100%</span>{% endif %}
+          </span>
+          <span class="fresh" id="fresh">数据截至 {{ (data_last or main.last or '')[:16] }} · 回测 {{ (result.generated_at or '')[:16]|replace('T', ' ') }}</span>
+        </div>
+        <div class="legend" id="legend">
+          <span class="lg">10bp 策略</span><span class="lg">20bp 策略</span><span class="lg">币种（点图例切换显隐）</span>
+        </div>
       </div>
       <div class="chart-box" id="chart"></div>
       <div class="tip" id="tip" hidden></div>
     </section>
+
     <aside class="card side">
       <div class="panel-head"><b>年度收益</b><span class="hint">点年份看该年交易段</span></div>
       <div class="yearly" id="yearly"></div>
@@ -198,8 +270,8 @@
           <div><div class="k">中位持有</div><div class="v">{{ ts.median_hold_days|num(1) }} 天</div></div>
         </div>
       </details>
-      <div class="note" style="margin-top:12px">
-        信号在 bar 收盘产生、下一根生效；不满足条件时 100% 持 USDT。区间指标按所选区间重算，全样本统计为完整回测。
+      <div class="note" style="margin-top:10px">
+        信号在 bar 收盘产生、下一根生效；不满足条件时 100% 持 USDT。区间指标按所选区间重算，全部区间为 bar 级回测值。
       </div>
     </aside>
   </div>
@@ -221,7 +293,7 @@
         </div>
         {% endfor %}
       </div>
-      <div class="small" style="margin-top:10px">
+      <div class="small" style="margin-top:8px">
         目标：
         {% if signal.target %}{% for s in signal.target %}<span class="pill sym">{{ s }}</span> {% endfor %}
         {% else %}<span class="pill cash">USDT 现金</span>{% endif %}
@@ -235,7 +307,7 @@
   <div class="card mb16">
     <h2>纸面账户（{{ cfg.execution.mode }}）</h2>
     {% if kill %}
-      <div class="issue error" style="margin-bottom:10px">KILL 已启用 · {{ kill.reason }} · {{ kill.ts }}</div>
+      <div class="issue error" style="margin-bottom:8px">KILL 已启用 · {{ kill.reason }} · {{ kill.ts }}</div>
     {% endif %}
     {% if paper %}
       <div class="kv">
@@ -246,7 +318,7 @@
         <div><div class="k">手续费</div><div class="v">{{ paper.fees|num(2) }}</div></div>
         <div><div class="k">最后处理 bar</div><div class="v mono">{{ paper.last_bar or '—' }}</div></div>
       </div>
-      <div class="small" style="margin-top:10px">
+      <div class="small" style="margin-top:8px">
         持仓：
         {% if paper.positions %}
           {% for sym, qty in paper.positions.items() %}<span class="pill sym">{{ sym }} × {{ '%.6g'|format(qty) }}</span> {% endfor %}
@@ -255,7 +327,7 @@
         {% if paper.last_target %}{% for s in paper.last_target %}<span class="pill sym">{{ s }}</span> {% endfor %}
         {% else %}<span class="pill cash">USDT 现金</span>{% endif %}
       </div>
-      <div class="tiny muted" style="margin-top:8px">
+      <div class="tiny muted" style="margin-top:6px">
         状态更新 {{ paper.updated_at }}
         {% if heartbeat %} · 调度心跳 {{ heartbeat.ts }}（第 {{ heartbeat.iteration }} 次，{{ heartbeat.status }}）{% endif %}
       </div>
@@ -268,7 +340,7 @@
   <div class="card mb16">
     <h2>实盘账户（Binance {{ 'testnet' if cfg.execution.testnet else 'mainnet' }}）</h2>
     {% if not cfg.execution.testnet %}
-      <div class="issue error" style="margin-bottom:10px">主网实盘：下单使用真实资金</div>
+      <div class="issue error" style="margin-bottom:8px">主网实盘：下单使用真实资金</div>
     {% endif %}
     <div class="kv">
       <div><div class="k">权益</div><div class="v">{{ live.equity|num(2) }}</div></div>
@@ -280,7 +352,7 @@
       <div><div class="k">对账漂移</div><div class="v {{ 'neg' if live.drift_blocked else '' }}">{{ live.drift_pct|num(2) }}%{% if live.drift_blocked %} · 已拦截{% endif %}</div></div>
       <div><div class="k">待确认订单</div><div class="v">{{ live.pending|length }}</div></div>
     </div>
-    <div class="small" style="margin-top:10px">
+    <div class="small" style="margin-top:8px">
       持仓：
       {% if live.positions %}
         {% for sym, qty in live.positions.items() %}<span class="pill sym">{{ sym }} × {{ '%.6g'|format(qty) }}</span> {% endfor %}
@@ -290,55 +362,59 @@
       {% else %}<span class="pill cash">USDT 现金</span>{% endif %}
     </div>
     {% if live.pending %}
-      <div class="issue warn" style="margin-top:10px">
+      <div class="issue warn" style="margin-top:8px">
         有待确认订单，last_bar 暂不推进；恢复成交后自动继续。请勿手工重复下单。
       </div>
-      <table style="margin-top:8px">
-        <thead><tr><th>标的</th><th>方向</th><th>数量</th><th>状态</th><th>clientOrderId</th></tr></thead>
-        <tbody>
-          {% for o in live.pending %}
-          <tr><td>{{ o.symbol }}</td><td>{{ o.side }}</td><td class="mono">{{ '%.8g'|format(o.qty) }}</td><td>{{ o.status }}</td><td class="mono">{{ o.client_order_id }}</td></tr>
-          {% endfor %}
-        </tbody>
-      </table>
+      <div class="tablewrap" style="margin-top:6px">
+        <table>
+          <thead><tr><th>标的</th><th>方向</th><th>数量</th><th>状态</th><th>clientOrderId</th></tr></thead>
+          <tbody>
+            {% for o in live.pending %}
+            <tr><td>{{ o.symbol }}</td><td>{{ o.side }}</td><td class="mono">{{ '%.8g'|format(o.qty) }}</td><td>{{ o.status }}</td><td class="mono">{{ o.client_order_id }}</td></tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
     {% endif %}
-    <div class="tiny muted" style="margin-top:8px">
+    <div class="tiny muted" style="margin-top:6px">
       状态更新 {{ live.updated_at }}{% if live.drift_ts %} · 最近对账 {{ live.drift_ts }}{% endif %}
     </div>
   </div>
   {% endif %}
 
-  <div class="grid" style="grid-template-columns:1fr 1fr;gap:16px" id="bottomGrid">
+  <div class="grid" id="bottomGrid">
     <div class="card">
       <h2>数据健康</h2>
-      <table>
-        <thead><tr><th>标的</th><th>行数</th><th>首根</th><th>末根</th><th>状态</th></tr></thead>
-        <tbody>
-        {% for s in status %}
-          {% set v = validation.get(s.symbol) or {} %}
-          <tr>
-            <td><span class="pill sym">{{ s.symbol }}</span></td>
-            <td>{{ s.rows if s.rows is not none else '—' }}</td>
-            <td class="mono tiny">{{ (s.first or '—')[:16] }}</td>
-            <td class="mono tiny">{{ (s.last or '—')[:16] }}</td>
-            <td>
-              {% if v.ok %}<span class="badge on">OK</span>
-              {% elif v.issues %}<span class="badge err">异常</span>
-              {% else %}<span class="badge warn">未校验</span>{% endif %}
-            </td>
-          </tr>
-        {% endfor %}
-        </tbody>
-      </table>
-      {% if validation_at %}<div class="tiny muted" style="margin-top:8px">校验时间 {{ validation_at }}</div>{% endif %}
-      <div style="margin-top:10px">
+      <div class="tablewrap">
+        <table>
+          <thead><tr><th>标的</th><th>行数</th><th>首根</th><th>末根</th><th>状态</th></tr></thead>
+          <tbody>
+          {% for s in status %}
+            {% set v = validation.get(s.symbol) or {} %}
+            <tr>
+              <td><span class="pill sym">{{ s.symbol }}</span></td>
+              <td>{{ s.rows if s.rows is not none else '—' }}</td>
+              <td class="mono tiny">{{ (s.first or '—')[:16] }}</td>
+              <td class="mono tiny">{{ (s.last or '—')[:16] }}</td>
+              <td>
+                {% if v.ok %}<span class="badge on">OK</span>
+                {% elif v.issues %}<span class="badge err">异常</span>
+                {% else %}<span class="badge warn">未校验</span>{% endif %}
+              </td>
+            </tr>
+          {% endfor %}
+          </tbody>
+        </table>
+      </div>
+      {% if validation_at %}<div class="tiny muted" style="margin-top:6px">校验时间 {{ validation_at }}</div>{% endif %}
+      <div style="margin-top:8px">
         {% for sym, v in validation.items() %}
           {% for issue in (v.issues or []) %}
             <div class="issue {{ issue.severity }}" style="margin-top:6px">{{ sym }} · {{ issue.code }} · {{ issue.detail }}</div>
           {% endfor %}
         {% endfor %}
       </div>
-      <details style="margin-top:10px">
+      <details style="margin-top:8px">
         <summary>清单哈希（sha256，前 16 位）</summary>
         <div class="mono tiny muted" style="margin-top:6px">
           {% for s in status %}{{ s.symbol }}: {{ (s.sha256 or '—')[:16] }}<br>{% endfor %}
@@ -349,18 +425,20 @@
     <div class="card">
       <h2>审计流水（最近 40 条，倒序）</h2>
       {% if audit %}
-      <table>
-        <thead><tr><th>时间</th><th>阶段</th><th>事件</th></tr></thead>
-        <tbody>
-        {% for e in audit %}
-          <tr>
-            <td class="mono tiny">{{ (e.ts or '')[:19] }}</td>
-            <td><span class="pill">{{ e.stage }}</span></td>
-            <td class="tiny">{{ e.event }}{% if e.symbol %} · {{ e.symbol }}{% endif %}{% if e.message %} · {{ e.message }}{% endif %}</td>
-          </tr>
-        {% endfor %}
-        </tbody>
-      </table>
+      <div class="tablewrap">
+        <table>
+          <thead><tr><th>时间</th><th>阶段</th><th>事件</th></tr></thead>
+          <tbody>
+          {% for e in audit %}
+            <tr>
+              <td class="mono tiny">{{ (e.ts or '')[:19] }}</td>
+              <td><span class="pill">{{ e.stage }}</span></td>
+              <td class="tiny">{{ e.event }}{% if e.symbol %} · {{ e.symbol }}{% endif %}{% if e.message %} · {{ e.message }}{% endif %}</td>
+            </tr>
+          {% endfor %}
+          </tbody>
+        </table>
+      </div>
       {% else %}
       <p class="muted small">暂无审计记录。</p>
       {% endif %}
@@ -393,8 +471,9 @@
   const sign = (v) => v > 0 ? 'pos' : (v < 0 ? 'neg' : '');
   const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   const day = (ms) => new Date(ms).toISOString().slice(0, 10);
+  const stamp = (s) => s ? String(s).slice(0, 16).replace('T', ' ') : '—';
 
-  const S = { data: null, years: 0, chart: null, series: [], colors: {}, range: null };
+  const S = { data: null, years: 0, chart: null, pane1: null, series: [], dd: null, ddPoints: [], hidden: new Set(), range: null };
 
   function sliceRange(points, years) {
     if (!points || !points.length) return [];
@@ -402,6 +481,31 @@
     const cut = points[points.length - 1].t - years * MS_YEAR;
     const rows = points.filter((p) => p.t >= cut);
     return rows.length ? rows : points.slice(-1);
+  }
+
+  function normalize(points) {
+    if (!points || !points.length) return [];
+    const base = points[0].v || 1;
+    return points.map((p) => ({ t: p.t, v: p.v / base }));
+  }
+
+  function drawdown(points) {
+    let peak = -Infinity;
+    return points.map((p) => {
+      if (p.v > peak) peak = p.v;
+      return { t: p.t, v: peak > 0 ? p.v / peak - 1 : 0 };
+    });
+  }
+
+  function nearest(points, target) {
+    if (!points || !points.length) return null;
+    if (target < points[0].t) return points[0].v;
+    let lo = 0, hi = points.length - 1, best = points[0];
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if (points[mid].t <= target) { best = points[mid]; lo = mid + 1; } else hi = mid - 1;
+    }
+    return best.v;
   }
 
   function stats(points) {
@@ -442,6 +546,15 @@
     const nav = sliceRange(S.data.nav, years);
     if (!nav.length) return null;
     return { years, start: nav[0].t, end: nav[nav.length - 1].t, nav };
+  }
+
+  function renderHoldings() {
+    const sig = (S.data && S.data.signal) || {};
+    const rows = (sig.rows || []).filter((r) => (r.weight || 0) > 0);
+    el('holdings').innerHTML = rows.length
+      ? rows.map((r) => `<span class="hold">${esc(r.symbol)} ${Math.round((r.weight || 0) * 100)}%</span>`).join(' ')
+      : '<span class="hold cash">USDT 现金 100%</span>';
+    el('fresh').textContent = `数据截至 ${S.data.data_last ? String(S.data.data_last).slice(0, 16) : day(S.data.nav[S.data.nav.length - 1].t)} · 回测 ${stamp(S.data.generated_at)}`;
   }
 
   function renderCards(r, nav) {
@@ -543,71 +656,89 @@
     if (S.chart) return S.chart;
     S.chart = LWC.createChart(el('chart'), {
       autoSize: true,
-      layout: { background: { color: 'transparent' }, textColor: '#8b99ad', fontSize: 11 },
+      layout: { background: { color: 'transparent' }, textColor: '#8b99ad', fontSize: 11, attributionLogo: false },
       grid: { vertLines: { color: '#171f2c' }, horzLines: { color: '#171f2c' } },
-      rightPriceScale: { borderColor: '#222c3d', mode: LWC.PriceScaleMode.Logarithmic, scaleMargins: { top: 0.08, bottom: 0.08 } },
+      rightPriceScale: { borderColor: '#222c3d', scaleMargins: { top: 0.08, bottom: 0.08 } },
       timeScale: { borderColor: '#222c3d', rightOffset: 4, minBarSpacing: 0.02, timeVisible: false },
       crosshair: { mode: LWC.CrosshairMode.Normal },
       localization: { locale: 'zh-CN' },
     });
+    // 主图对数轴；第二个 pane 固定 100px 给回撤，必须线性轴（回撤是负值）
+    S.chart.panes()[0].priceScale('right').applyOptions({ mode: LWC.PriceScaleMode.Logarithmic });
+    const pane1 = S.chart.addPane(true);
+    pane1.setHeight(100);
+    pane1.priceScale('right').applyOptions({ mode: LWC.PriceScaleMode.Normal });
+    S.pane1 = pane1;
+
     S.chart.subscribeCrosshairMove((param) => {
       const tip = el('tip');
       if (!param.time || !param.point || !S.series.length) { tip.hidden = true; return; }
       const target = param.time * 1000;
-      const rows = S.series.map(({ label, line, color, points }) => {
-        const item = param.seriesData.get(line);
-        let value = item ? item.value : undefined;
-        if (value === undefined && points && points.length) {
-          // 币种为日线、策略为采样净值，时间轴无同点；退化为「不晚于光标」的最近点
-          let lo = 0, hi = points.length - 1, best = points[0];
-          while (lo <= hi) {
-            const mid = (lo + hi) >> 1;
-            if (points[mid].t <= target) { best = points[mid]; lo = mid + 1; } else hi = mid - 1;
-          }
-          value = best.v;
-        }
-        if (value === undefined) return null;
-        return `<div><span style="color:${color}">●</span> ${esc(label)} <span class="v">${value.toFixed(2)}</span></div>`;
+      const rows = S.series.filter((s) => !S.hidden.has(s.key)).map((s) => {
+        const item = param.seriesData.get(s.line);
+        const value = item && item.value !== undefined ? item.value : nearest(s.points, target);
+        if (value === undefined || value === null) return null;
+        return `<div><span style="color:${s.color}">●</span> ${esc(s.label)} <span class="v">${value.toFixed(2)}×</span></div>`;
       }).filter(Boolean);
+      const ddv = nearest(S.ddPoints, target);
+      if (ddv !== null) rows.push(`<div><span style="color:#f87171">●</span> 回撤 <span class="v">${(ddv * 100).toFixed(2)}%</span></div>`);
       if (!rows.length) { tip.hidden = true; return; }
       const box = el('chart').getBoundingClientRect();
-      const x = Math.min(Math.max(param.point.x + 14, 8), box.width - 150);
-      const y = Math.min(Math.max(param.point.y + 12, 8), box.height - 90);
+      const x = Math.min(Math.max(param.point.x + 12, 6), Math.max(6, box.width - 150));
+      const y = Math.min(Math.max(param.point.y + 10, 6), Math.max(6, box.height - 96));
       tip.style.left = x + 'px';
       tip.style.top = y + 'px';
-      tip.innerHTML = `<div class="t">${day(param.time * 1000)}</div>${rows.join('')}`;
+      tip.innerHTML = `<div class="t">${day(target)}</div>${rows.join('')}`;
       tip.hidden = false;
     });
     return S.chart;
   }
 
+  function renderLegend(specs) {
+    el('legend').innerHTML = specs.map((s) => s.toggle
+      ? `<button type="button" class="lg${S.hidden.has(s.key) ? ' off' : ''}" data-key="${esc(s.key)}"><b style="color:${s.color}">●</b>${esc(s.label)}</button>`
+      : `<span class="lg"><b style="color:${s.color}">●</b>${esc(s.label)}</span>`).join('')
+      + '<span class="lg muted">点币种切换显隐</span>';
+  }
+
   function drawChart(r) {
     const chart = ensureChart();
     S.series.forEach(({ line }) => chart.removeSeries(line));
+    if (S.dd) { chart.removeSeries(S.dd); S.dd = null; }
     S.series = [];
-    const nav = sliceRange(S.data.nav, r.years);
-    const nav20 = sliceRange(S.data.nav_stress, r.years);
-    const specs = [];
-    specs.push({ label: '10bp 策略', color: '#f5b84b', width: 2.5, points: nav });
-    if (nav20.length) specs.push({ label: '20bp 策略', color: '#2dd4bf', width: 1.3, points: nav20 });
+
+    const raw = sliceRange(S.data.nav, r.years);
+    const raw20 = sliceRange(S.data.nav_stress, r.years);
+    const specs = [{ key: 'nav10', label: '10bp 策略', color: '#f5b84b', width: 2.5, points: normalize(raw), toggle: false }];
+    if (raw20.length) specs.push({ key: 'nav20', label: '20bp 策略', color: '#2dd4bf', width: 1.3, points: normalize(raw20), toggle: false });
     (S.data.assets || []).forEach((asset, i) => {
-      const points = sliceRange(asset.points || [], r.years);
+      const points = normalize(sliceRange(asset.points || [], r.years));
       if (points.length < 2) return;
-      const base = points[0].v || 1;
-      specs.push({
-        label: asset.code, color: S.colors[asset.code] || COLORS[i % COLORS.length], width: 1.2,
-        points: points.map((p) => ({ t: p.t, v: p.v / base })),
-      });
+      specs.push({ key: asset.code, label: asset.code, color: COLORS[i % COLORS.length], width: 1.2, points, toggle: true });
     });
+
     specs.forEach((spec) => {
       const line = chart.addSeries(LWC.LineSeries, {
         color: spec.color, lineWidth: spec.width, priceLineVisible: false, lastValueVisible: false,
+        visible: !S.hidden.has(spec.key),
         priceFormat: { type: 'custom', formatter: (v) => v >= 100 ? v.toFixed(0) : v.toFixed(2) },
-      });
+      }, 0);
       line.setData(spec.points.map((p) => ({ time: p.t / 1000, value: p.v })));
-      S.series.push({ label: spec.label, color: spec.color, line, points: spec.points });
+      S.series.push({ ...spec, line });
     });
-    el('legend').innerHTML = specs.map((s) => `<span><b style="color:${s.color}">●</b> ${esc(s.label)}</span>`).join('');
+
+    S.ddPoints = drawdown(raw);
+    S.dd = S.pane1.addSeries(LWC.BaselineSeries, {
+      baseValue: { type: 'price', price: 0 },
+      lineWidth: 1, lineColor: 'rgba(248,113,113,.9)',
+      topLineColor: 'rgba(248,113,113,.9)', topFillColor1: 'rgba(248,113,113,.10)', topFillColor2: 'rgba(248,113,113,.02)',
+      bottomLineColor: 'rgba(248,113,113,.9)', bottomFillColor1: 'rgba(248,113,113,.02)', bottomFillColor2: 'rgba(248,113,113,.24)',
+      priceLineVisible: false, lastValueVisible: true,
+      priceFormat: { type: 'custom', formatter: (v) => (v * 100).toFixed(0) + '%', minMove: 0.001 },
+    }, 1);
+    S.dd.setData(S.ddPoints.map((p) => ({ time: p.t / 1000, value: p.v })));
+
+    renderLegend(specs);
     chart.timeScale().fitContent();
     el('rangeNote').textContent = `${day(r.start)} → ${day(r.end)}`;
   }
@@ -630,12 +761,33 @@
     });
   }
 
+  async function load() {
+    const resp = await fetch('api/momentum', { cache: 'no-store' });
+    if (!resp.ok) throw new Error('HTTP ' + resp.status);
+    S.data = await resp.json();
+    S.hidden.clear();
+    renderHoldings();
+    renderSpans();
+    applyRange();
+  }
+
   document.querySelectorAll('#ranges button').forEach((btn) => {
     btn.onclick = () => {
       document.querySelectorAll('#ranges button').forEach((b) => b.classList.toggle('on', b === btn));
       S.years = Number(btn.dataset.years);
       applyRange();
     };
+  });
+
+  el('legend').addEventListener('click', (ev) => {
+    const btn = ev.target.closest('button.lg');
+    if (!btn) return;
+    const key = btn.dataset.key;
+    if (S.hidden.has(key)) S.hidden.delete(key); else S.hidden.add(key);
+    const item = S.series.find((s) => s.key === key);
+    if (item) item.line.applyOptions({ visible: !S.hidden.has(key) });
+    btn.classList.toggle('off', S.hidden.has(key));
+    el('tip').hidden = true;
   });
 
   el('yearly').addEventListener('click', (ev) => {
@@ -654,18 +806,16 @@
     wrapper.insertAdjacentHTML('beforeend', yearDetail(Number(button.dataset.year)));
   });
 
-  (async () => {
-    try {
-      const resp = await fetch('api/momentum');
-      if (!resp.ok) throw new Error('HTTP ' + resp.status);
-      S.data = await resp.json();
-      (S.data.assets || []).forEach((asset, i) => { S.colors[asset.code] = COLORS[i % COLORS.length]; });
-      renderSpans();
-      applyRange();
-    } catch (err) {
-      el('legend').innerHTML = `<span class="neg">行情数据加载失败：${esc(err.message)}</span>`;
-    }
-  })();
+  el('refresh').addEventListener('click', () => {
+    const btn = el('refresh');
+    btn.disabled = true;
+    btn.textContent = '刷新中…';
+    location.reload();
+  });
+
+  load().catch((err) => {
+    el('legend').innerHTML = `<span class="neg">行情数据加载失败：${esc(err.message)}</span>`;
+  });
 })();
 </script>
 {% endif %}

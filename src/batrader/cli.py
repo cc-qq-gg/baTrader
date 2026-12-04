@@ -12,7 +12,7 @@ from pathlib import Path
 import pandas as pd
 
 from .config import ConfigError, has_binance_credentials, load_config, load_secrets
-from .data.pipeline import data_status, fetch_all, load_panel, validate_all
+from .data.pipeline import data_status, fetch_all, fetch_recent, load_panel, validate_all
 from .execution.engine import PaperEngine
 from .execution.exchange import BinanceExchange, ExchangeError
 from .execution.live import LiveEngine
@@ -32,12 +32,20 @@ def _ctx(args):
 def cmd_fetch(args) -> int:
     cfg, logger, audit = _ctx(args)
     symbols = [s.strip().upper() for s in args.symbols.split(",")] if args.symbols else None
-    logger.info("抓取 %s %s，全量=%s", cfg.strategy.universe, cfg.strategy.interval, args.full)
-    report = fetch_all(cfg, audit, full=args.full, symbols=symbols)
+    logger.info("抓取 %s %s，全量=%s，rest补数=%s", cfg.strategy.universe, cfg.strategy.interval,
+                args.full, not args.no_rest)
+    if args.only_rest:
+        report = fetch_recent(cfg, audit, symbols=symbols)
+    else:
+        report = fetch_all(cfg, audit, full=args.full, symbols=symbols, recent=not args.no_rest)
     ok = True
     for sym, r in report.items():
         if r.get("ok"):
-            print(f"  {sym:<9} rows={r.get('rows'):>7}  {r.get('first')} → {r.get('last')}  new={r.get('new_rows')}")
+            rest = f"  +rest={r.get('rest_rows', 0)}" if "rest_rows" in r else ""
+            print(f"  {sym:<9} rows={r.get('rows'):>7}  {r.get('first')} → {r.get('last')}  "
+                  f"new={r.get('new_rows', 0)}{rest}")
+            if r.get("rest_error"):
+                print(f"      REST 补数失败：{r['rest_error']}")
         else:
             ok = False
             print(f"  {sym:<9} 失败: {r.get('error')}")
@@ -298,6 +306,8 @@ def build_parser() -> argparse.ArgumentParser:
     f = sub.add_parser("fetch", help="抓取/增量更新 Binance Vision K 线")
     f.add_argument("--full", action="store_true", help="忽略本地数据，从策略起点全量重抓")
     f.add_argument("--symbols", default=None, help="逗号分隔，默认整个 universe")
+    f.add_argument("--no-rest", action="store_true", help="只用 Vision 归档，不用公共 REST 补最新 bar")
+    f.add_argument("--only-rest", action="store_true", help="跳过归档，只用公共 REST 补最新已收盘 bar")
     f.set_defaults(func=cmd_fetch)
 
     v = sub.add_parser("validate", help="完整性校验")

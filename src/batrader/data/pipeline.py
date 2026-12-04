@@ -18,7 +18,94 @@ from .store import (
     read_klines_csv,
     write_json,
 )
-from .validate import validate_klines
+from .validate import interval_ms, validate_klines
+
+
+def _rest_frame(rows: list[list]) -> pd.DataFrame:
+    if not rows:
+        return pd.DataFrame(columns=vision.COLUMNS)
+    df = pd.DataFrame([r[:6] for r in rows], columns=["ts", "open", "high", "low", "close", "volume"])
+    for col in vision.COLUMNS[1:]:
+        df[col] = pd.to_numeric(df[col], errors="coerce")
+    df["candle_begin_time"] = pd.to_datetime(df["ts"], unit="ms", utc=True).dt.tz_localize(None)
+    df = df.dropna(subset=["open", "high", "low", "close"])
+    return df[vision.COLUMNS].reset_index(drop=True)
+
+
+def fetch_recent(
+    cfg: AppConfig,
+    audit: AuditLog,
+    *,
+    symbols: list[str] | None = None,
+    limit: int = 500,
+    client=None,
+    now: datetime | None = None,
+) -> dict:
+    """从 Binance 公共 REST 补最新已收盘 bar。
+
+    Vision 日包次日才发布（最坏滞后近 28h），页面/回测在发布前会落后一到两根 bar；
+    这里用同一个公共域 /api/v3/klines 取已收盘 bar，只追加比本地更新的时间戳，
+    不重写归档历史（Vision 后续发布时仍以归档为准）。
+    """
+    universe = symbols or cfg.strategy.universe
+    ensure_dirs(cfg.data.klines_dir, cfg.data.manifest_dir)
+    own_client = client is None
+    client = client or vision.build_client(proxy=cfg.execution.proxy)
+    now = now or datetime.now(timezone.utc).replace(tzinfo=None)
+    step = pd.Timedelta(milliseconds=interval_ms(cfg.strategy.interval))
+    base = (cfg.execution.data_api_base or "https://data-api.binance.vision").rstrip("/")
+    report: dict[str, dict] = {}
+
+    try:
+        for symbol in universe:
+            path = cfg.data.klines_path(symbol)
+            existing = read_klines_csv(path)
+            try:
+                resp = client.get(
+                    f"{base}/api/v3/klines",
+                    params={"symbol": symbol, "interval": cfg.strategy.interval, "limit": limit},
+                )
+                resp.raise_for_status()
+                new = _rest_frame(resp.json())
+            except Exception as exc:
+                audit.error("fetch", f"{symbol} REST 补数失败: {exc}", symbol=symbol)
+                report[symbol] = {"ok": False, "error": str(exc)}
+                continue
+
+            new = new[(new["candle_begin_time"] + step) <= pd.Timestamp(now)]
+            if not existing.empty:
+                new = new[new["candle_begin_time"] > existing["candle_begin_time"].max()]
+            if new.empty:
+                report[symbol] = {
+                    "ok": True,
+                    "rest_rows": 0,
+                    "rows": int(len(existing)),
+                    "first": str(existing["candle_begin_time"].min()) if not existing.empty else None,
+                    "last": str(existing["candle_begin_time"].max()) if not existing.empty else None,
+                }
+                continue
+
+            merged = pd.concat([existing, new], ignore_index=True)
+            merged = merged.drop_duplicates(subset=["candle_begin_time"], keep="last")
+            merged = merged.sort_values("candle_begin_time").reset_index(drop=True)
+            atomic_write_csv(merged, path)
+
+            prev = read_json(cfg.data.manifest_path(symbol), default={}) or {}
+            manifest = build_manifest(merged, path, symbol, cfg.strategy.interval)
+            for key in ("source", "fetch_months", "fetch_days", "missing_days", "failed_days", "new_rows"):
+                if key in prev:
+                    manifest[key] = prev[key]
+            manifest["source"] = cfg.data.source
+            manifest["fetched_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+            manifest["rest_rows"] = int(len(new))
+            manifest["rest_last"] = str(new["candle_begin_time"].max())
+            write_json(cfg.data.manifest_path(symbol), manifest)
+            audit.event("fetch", "recent", symbol=symbol, rest_rows=int(len(new)), last=manifest["last"])
+            report[symbol] = {"ok": True, "rest_rows": int(len(new)), **manifest}
+    finally:
+        if own_client:
+            client.close()
+    return report
 
 
 def fetch_all(
@@ -28,6 +115,7 @@ def fetch_all(
     full: bool = False,
     symbols: list[str] | None = None,
     client=None,
+    recent: bool = True,
 ) -> dict:
     universe = symbols or cfg.strategy.universe
     ensure_dirs(cfg.data.raw_dir, cfg.data.klines_dir, cfg.data.manifest_dir)
@@ -99,6 +187,17 @@ def fetch_all(
             write_json(cfg.data.manifest_path(symbol), manifest)
             audit.event("clean", "merged", **manifest)
             report[symbol] = {"ok": True, **manifest}
+
+        if recent:
+            top = fetch_recent(cfg, audit, symbols=universe, client=client)
+            for sym, r in top.items():
+                if sym not in report:
+                    continue
+                report[sym]["rest_rows"] = r.get("rest_rows", 0)
+                if r.get("ok") and r.get("last"):
+                    report[sym]["last"] = r.get("last")
+                elif not r.get("ok"):
+                    report[sym]["rest_error"] = r.get("error")
     finally:
         if own_client:
             client.close()

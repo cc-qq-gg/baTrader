@@ -17,6 +17,7 @@ from ..data.pipeline import data_status, load_panel
 from ..data.store import read_json
 from ..execution.state import load_state
 from ..logging_setup import tail_audit
+from ..strategy.momentum import compute_momentum, compute_weights, momentum_snapshot
 
 TEMPLATE_DIR = Path(__file__).parent / "templates"
 STATIC_DIR = Path(__file__).parent / "static"
@@ -93,15 +94,11 @@ def _span(nav: list[dict], years: float) -> dict:
     return {"years": years, "total": total, "first": first["t"], "last": last["t"]}
 
 
-def _asset_points(cfg: AppConfig) -> list[dict]:
-    try:
-        panel = load_panel(cfg)
-    except (RuntimeError, FileNotFoundError):
-        return []
+def _asset_points(panel: pd.DataFrame | None, universe: list[str]) -> list[dict]:
     if panel is None or panel.empty:
         return []
     out = []
-    for symbol in cfg.strategy.universe:
+    for symbol in universe:
         if symbol not in panel.columns:
             continue
         series = panel[symbol].dropna()
@@ -117,7 +114,30 @@ def _asset_points(cfg: AppConfig) -> list[dict]:
     return out
 
 
-def build_momentum_payload(cfg: AppConfig, result: dict) -> dict:
+def load_panel_or_none(cfg: AppConfig) -> pd.DataFrame | None:
+    try:
+        return load_panel(cfg)
+    except (RuntimeError, FileNotFoundError):
+        return None
+
+
+def current_signal(cfg: AppConfig, panel: pd.DataFrame | None, fallback: dict | None = None) -> dict:
+    """用当前 K 线实时算最后收盘 bar 的信号；数据缺失时退回回测落盘快照。"""
+    if panel is None or panel.empty:
+        return fallback or {}
+    momentum = compute_momentum(panel, cfg.strategy.n)
+    weights = compute_weights(
+        momentum,
+        top_k=cfg.strategy.top_k,
+        entry=cfg.strategy.entry,
+        exit=cfg.strategy.exit,
+    )
+    return momentum_snapshot(momentum, weights)
+
+
+def build_momentum_payload(cfg: AppConfig, result: dict, panel: pd.DataFrame | None = None) -> dict:
+    if panel is None:
+        panel = load_panel_or_none(cfg)
     nav10 = _points(result.get("nav") or [])
     nav20 = _points(result.get("nav_stress") or [])
     episodes = []
@@ -136,6 +156,7 @@ def build_momentum_payload(cfg: AppConfig, result: dict) -> dict:
         )
     main = result.get("main") or {}
     stress = result.get("stress") or {}
+    data_last = str(panel.index[-1]) if panel is not None and not panel.empty else main.get("last")
     return {
         "generated_at": result.get("generated_at"),
         "data_source": result.get("data_source"),
@@ -174,9 +195,10 @@ def build_momentum_payload(cfg: AppConfig, result: dict) -> dict:
         ],
         "nav": nav10,
         "nav_stress": nav20,
-        "assets": _asset_points(cfg),
+        "assets": _asset_points(panel, cfg.strategy.universe),
         "episodes": episodes,
-        "signal": result.get("signal") or {},
+        "signal": current_signal(cfg, panel, result.get("signal")),
+        "data_last": data_last,
     }
 
 
@@ -203,7 +225,8 @@ def create_app(cfg: AppConfig | None = None) -> FastAPI:
 
     @app.get("/api/momentum")
     def api_momentum():
-        return JSONResponse(build_momentum_payload(cfg, load_result()))
+        payload = build_momentum_payload(cfg, load_result())
+        return JSONResponse(payload, headers={"Cache-Control": "no-store"})
 
     @app.get("/api/audit")
     def api_audit(limit: int = 100):
@@ -215,11 +238,12 @@ def create_app(cfg: AppConfig | None = None) -> FastAPI:
         validation = read_json(cfg.data.manifest_dir / "validation.json", default={}) or {}
         status = data_status(cfg)
         audit = tail_audit(cfg.logging.dir, limit=40)[::-1]
+        panel = load_panel_or_none(cfg)
 
         main = result.get("main") or {}
         stress = result.get("stress") or {}
 
-        signal = result.get("signal") or {}
+        signal = current_signal(cfg, panel, result.get("signal"))
         target = set(signal.get("target") or [])
         rows = signal.get("rows") or []
         max_abs = max((abs(r.get("momentum") or 0) for r in rows), default=0.0) or 1.0
@@ -230,13 +254,9 @@ def create_app(cfg: AppConfig | None = None) -> FastAPI:
 
         paper = load_state(cfg.data.state_dir / "paper_state.json")
         last_prices = {}
-        try:
-            panel = load_panel(cfg)
-            if not panel.empty:
-                last = panel.index[-1]
-                last_prices = {s: float(panel.at[last, s]) for s in panel.columns}
-        except Exception:
-            pass
+        if panel is not None and not panel.empty:
+            last = panel.index[-1]
+            last_prices = {s: float(panel.at[last, s]) for s in panel.columns}
         paper_view = None
         if paper is not None:
             equity = paper.equity(last_prices) if last_prices else paper.cash
@@ -296,8 +316,10 @@ def create_app(cfg: AppConfig | None = None) -> FastAPI:
                 "live": live_view,
                 "kill": kill,
                 "heartbeat": heartbeat,
+                "data_last": str(panel.index[-1]) if panel is not None and not panel.empty else None,
                 "now": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
             },
+            headers={"Cache-Control": "no-store"},
         )
 
     return app

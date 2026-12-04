@@ -1,0 +1,189 @@
+from __future__ import annotations
+
+from datetime import datetime
+
+import pandas as pd
+
+from batrader.config import load_config
+from batrader.data import pipeline
+from batrader.data.store import COLUMNS, atomic_write_csv, read_json
+
+TOML = """
+[strategy]
+name = "demo"
+universe = ["BTCUSDT"]
+interval = "4h"
+momentum = "px_ma"
+n = 20
+entry = 0.03
+exit = 0.0
+top_k = 1
+cost_bps = 10.0
+cost_bps_stress = 20.0
+start = "2020-01-01"
+oos_start = "2020-02-01"
+
+[data]
+raw_dir = "data/raw"
+klines_dir = "data/klines"
+manifest_dir = "data/manifests"
+backtest_dir = "data/backtest"
+state_dir = "data/state"
+max_staleness_hours = 30
+
+[execution]
+mode = "paper"
+data_api_base = "https://data-api.binance.vision"
+"""
+
+
+def _cfg(tmp_path):
+    (tmp_path / "config").mkdir()
+    path = tmp_path / "config" / "strategy.toml"
+    path.write_text(TOML, encoding="utf-8")
+    return load_config(path)
+
+
+def _bar(ts: str, close: float) -> list:
+    ms = int(pd.Timestamp(ts).value // 1_000_000)
+    return [ms, close, close, close, close, 1.0, ms, 0, 0, 0, 0, 0]
+
+
+class _Resp:
+    def __init__(self, payload):
+        self.payload = payload
+
+    def raise_for_status(self):
+        return None
+
+    def json(self):
+        return self.payload
+
+
+class _Client:
+    def __init__(self, payload=None, error: Exception | None = None):
+        self.payload = payload or []
+        self.error = error
+        self.calls: list[dict] = []
+
+    def get(self, url, params=None):
+        self.calls.append({"url": url, "params": params})
+        if self.error is not None:
+            raise self.error
+        return _Resp(self.payload)
+
+
+def _seed(cfg, rows: list[tuple[str, float]]):
+    df = pd.DataFrame(
+        {
+            "candle_begin_time": pd.to_datetime([r[0] for r in rows]),
+            "open": [r[1] for r in rows],
+            "high": [r[1] for r in rows],
+            "low": [r[1] for r in rows],
+            "close": [r[1] for r in rows],
+            "volume": 1.0,
+        }
+    )[COLUMNS]
+    atomic_write_csv(df, cfg.data.klines_path("BTCUSDT"))
+
+
+def test_fetch_recent_appends_only_closed_new_bars(tmp_path):
+    cfg = _cfg(tmp_path)
+    _seed(cfg, [("2026-12-02 16:00", 1.0), ("2026-12-02 20:00", 1.0)])
+    client = _Client(
+        [
+            _bar("2026-12-02 20:00", 7.0),  # 与本地同时间戳：不重写归档
+            _bar("2026-12-03 00:00", 2.0),
+            _bar("2026-12-03 20:00", 3.0),
+            _bar("2026-12-04 00:00", 4.0),  # 尚未收盘
+        ]
+    )
+
+    report = pipeline.fetch_recent(
+        cfg, audit=_audit(tmp_path), client=client, now=datetime(2026, 12, 4, 2, 0)
+    )
+
+    row = report["BTCUSDT"]
+    assert row["ok"] and row["rest_rows"] == 2
+    assert pd.Timestamp(row["last"]) == pd.Timestamp("2026-12-03 20:00")
+    df = pd.read_csv(cfg.data.klines_path("BTCUSDT"), parse_dates=["candle_begin_time"])
+    assert len(df) == 4
+    assert df["close"].iloc[1] == 1.0, "REST 不应覆盖归档已有 bar"
+    assert df["close"].iloc[-1] == 3.0
+
+    manifest = read_json(cfg.data.manifest_path("BTCUSDT"))
+    assert manifest["rest_rows"] == 2
+    assert pd.Timestamp(manifest["rest_last"]) == pd.Timestamp("2026-12-03 20:00")
+    assert pd.Timestamp(manifest["last"]) == pd.Timestamp("2026-12-03 20:00")
+    assert manifest["source"] == "vision"
+    assert client.calls[0]["params"]["symbol"] == "BTCUSDT"
+
+
+def test_fetch_recent_no_new_bars_keeps_files(tmp_path):
+    cfg = _cfg(tmp_path)
+    _seed(cfg, [("2026-12-02 20:00", 1.0)])
+    client = _Client([_bar("2026-12-02 20:00", 9.0)])
+
+    report = pipeline.fetch_recent(
+        cfg, audit=_audit(tmp_path), client=client, now=datetime(2026, 12, 3, 0, 0)
+    )
+
+    assert report["BTCUSDT"]["ok"] and report["BTCUSDT"]["rest_rows"] == 0
+    assert not cfg.data.manifest_path("BTCUSDT").exists()
+
+
+def test_fetch_recent_network_error_keeps_csv(tmp_path):
+    cfg = _cfg(tmp_path)
+    _seed(cfg, [("2026-12-02 20:00", 1.0)])
+    before = cfg.data.klines_path("BTCUSDT").read_bytes()
+
+    report = pipeline.fetch_recent(cfg, audit=_audit(tmp_path), client=_Client(error=RuntimeError("boom")))
+
+    assert report["BTCUSDT"]["ok"] is False
+    assert "boom" in report["BTCUSDT"]["error"]
+    assert cfg.data.klines_path("BTCUSDT").read_bytes() == before
+
+
+def test_fetch_all_merges_rest_report(tmp_path, monkeypatch):
+    cfg = _cfg(tmp_path)
+    archive = pd.DataFrame(
+        {
+            "candle_begin_time": pd.to_datetime(["2026-12-02 16:00", "2026-12-02 20:00"]),
+            "open": [1.0, 1.0],
+            "high": [1.0, 1.0],
+            "low": [1.0, 1.0],
+            "close": [1.0, 1.0],
+            "volume": 1.0,
+        }
+    )[COLUMNS]
+
+    monkeypatch.setattr(
+        pipeline.vision,
+        "fetch_symbol",
+        lambda *a, **k: (
+            archive,
+            {"months": 0, "days": 2, "missing_days": ["2026-12-03"], "failed_days": []},
+        ),
+    )
+    seen: dict = {}
+
+    def fake_recent(cfg, audit, *, symbols=None, client=None, **kwargs):
+        seen["symbols"] = symbols
+        seen["client"] = client
+        return {"BTCUSDT": {"ok": True, "rest_rows": 2, "rows": 4, "last": "2026-12-03 20:00:00"}}
+
+    monkeypatch.setattr(pipeline, "fetch_recent", fake_recent)
+    client = _Client()
+
+    report = pipeline.fetch_all(cfg, _audit(tmp_path), client=client)
+
+    assert seen["symbols"] == ["BTCUSDT"] and seen["client"] is client
+    assert report["BTCUSDT"]["ok"] is True
+    assert report["BTCUSDT"]["rest_rows"] == 2
+    assert report["BTCUSDT"]["last"] == "2026-12-03 20:00:00"
+
+
+def _audit(tmp_path):
+    from batrader.logging_setup import AuditLog
+
+    return AuditLog(tmp_path / "logs")

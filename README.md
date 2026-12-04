@@ -10,7 +10,8 @@ Binance 现货动量轮动策略的自动化回测与执行系统（独立项目
 ```bash
 uv sync
 uv run batrader doctor            # 检查配置/密钥/数据
-uv run batrader fetch             # 从 Binance Vision 下载并增量合并 4h K 线
+uv run batrader fetch             # Vision 归档 + 公共 REST 补最新已收盘 bar
+uv run batrader fetch --only-rest # 只补最新 bar（Vision 日包滞后时刷新看板用）
 uv run batrader validate          # 完整性校验（网格、缺口、OHLC、时效）
 uv run batrader backtest          # 跑 10bp/20bp 两档回测，落盘 data/backtest/
 uv run batrader signal            # 打印最后一根已收盘 bar 的信号
@@ -26,13 +27,21 @@ uv run batrader serve             # http://127.0.0.1:8770/ 本地看板
 - **指标卡**：默认收起（`<details>`），摘要行给 CAGR / 回撤 / Sharpe；展开看区间收益、
   Calmar、交易段、胜率、平均持有等。
 - **交互净值图**：lightweight-charts（`static/vendor/`，随仓库分发，不走 CDN）；
-  10bp / 20bp 策略净值 + 四个币种（区间起点归一）同图，对数价格轴，十字光标浮层。
+  10bp / 20bp 策略净值 + 四个币种（区间起点归一）同图，主图对数价格轴，十字光标浮层。
+  切区间后从区间起点重新归一；顶部固定显示当前持仓（按最新收盘 bar 的权重）。
+- **回撤附图**：图下方第二个 pane 固定 100px，画 10bp 净值回撤（线性轴、红色填充），
+  与主图共享时间轴和十字光标。
+- **币种显隐**：点击图例中的币种切换该曲线显示/隐藏，切区间后保持。
+- **数据新鲜度**：页面与 `/api/momentum` 均 `Cache-Control: no-store`；页面顶部标注
+  最新 K 线时间与回测生成时间，信号按最新已收盘 bar 实时计算（无需重跑回测）。
+  Binance Vision 日包次日才发布，`fetch` 默认用公共 REST 补最新已收盘 bar。
 - **年度收益**：右侧年度条，点年份展开该年交易段（入场/出场/标的/持有/收益）。
 - **保留**：当前信号（动量排行条 + 目标仓位）、纸面账户、实盘账户（待确认订单、
   对账漂移）、数据健康与审计流水。
 
-数据接口：`GET /api/momentum` 返回 `meta / spans / nav / nav_stress / assets / episodes / signal`，
-时间戳统一为 UTC 毫秒，前端按区间切片。图表库为 vendor 静态文件，`/static/vendor/...`。
+数据接口：`GET /api/momentum` 返回 `meta / spans / nav / nav_stress / assets / episodes / signal / data_last`，
+时间戳统一为 UTC 毫秒，前端按区间切片。`signal` 按最新收盘 bar 实时计算，`data_last`
+是本地 K 线最后一根的时间。图表库为 vendor 静态文件，`/static/vendor/...`。
 
 非 debug 模式改模板需重启 `serve` 才生效。
 

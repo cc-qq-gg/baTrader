@@ -77,7 +77,9 @@ def test_api_momentum_payload(tmp_path):
     cfg = _cfg(tmp_path)
     run_and_save(cfg, _panel())
     client = TestClient(create_app(cfg))
-    data = client.get("/api/momentum").json()
+    resp = client.get("/api/momentum")
+    assert resp.headers["cache-control"] == "no-store"
+    data = resp.json()
     assert data["nav"], "应返回净值点位"
     assert data["nav"][0]["t"] > 1_000_000_000_000, "时间戳应为毫秒"
     assert [row["years"] for row in data["spans"]] == [1, 3, 5, 0]
@@ -85,6 +87,35 @@ def test_api_momentum_payload(tmp_path):
     assert data["meta"]["name"] == "demo"
     assert isinstance(data["episodes"], list)
     assert isinstance(data["assets"], list)
+    assert data["signal"]["bar_time"], "应带信号快照"
+
+
+def test_api_momentum_signal_uses_latest_klines(tmp_path):
+    """fetch 后未重跑回测时，页面信号仍按最新 K 线实时计算。"""
+    from batrader.data.store import COLUMNS, atomic_write_csv
+
+    cfg = _cfg(tmp_path)
+    panel = _panel()
+    run_and_save(cfg, panel)
+
+    extra_idx = pd.date_range(panel.index[-1] + pd.Timedelta(hours=4), periods=8, freq="4h")
+    full = panel.reindex(panel.index.append(extra_idx)).ffill()
+    assert full.index[-1] == extra_idx[-1]
+    for sym in panel.columns:
+        close = full[sym].astype(float)
+        df = pd.DataFrame({
+            "candle_begin_time": full.index,
+            "open": close.to_numpy(),
+            "high": close.to_numpy(),
+            "low": close.to_numpy(),
+            "close": close.to_numpy(),
+            "volume": 1.0,
+        })[COLUMNS]
+        atomic_write_csv(df, cfg.data.klines_path(sym))
+
+    data = TestClient(create_app(cfg)).get("/api/momentum").json()
+    assert data["data_last"] == str(extra_idx[-1])
+    assert data["signal"]["bar_time"] == str(extra_idx[-1])
 
 
 def test_static_lightweight_charts_served(tmp_path):
