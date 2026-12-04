@@ -18,6 +18,7 @@ from .execution.exchange import BinanceExchange, ExchangeError
 from .execution.live import LiveEngine
 from .execution.scheduler import run_loop
 from .logging_setup import AuditLog, setup_app_logger
+from .notify import mail, outbox
 from .strategy.backtest import run_and_save
 from .strategy.momentum import compute_momentum, compute_weights, momentum_snapshot
 
@@ -298,6 +299,52 @@ def cmd_status(args) -> int:
     return 0
 
 
+def cmd_mail(args) -> int:
+    """邮件通道自检与手工发信：真发只走一次前台投递，密码永远不打印。"""
+    cfg = load_config(args.config)
+    secrets = load_secrets()
+    mc = mail.load_mail_config(secrets)
+    queue = outbox.status(cfg)
+
+    if args.test:
+        if mc is None:
+            print("邮箱未配置：复制 config/secrets.example.toml 为 config/secrets.toml 后填入 [email]",
+                  file=sys.stderr)
+            return 1
+        subject = f"邮件通道测试 {datetime.now(timezone.utc):%Y-%m-%d %H:%M:%S} UTC"
+        ok = mail.send(cfg, subject, "收到这封说明 config/secrets.toml 的 [email] 与 SMTP 通道都是通的。",
+                       secrets=secrets)
+        print(f"探针 → {mc.receiver}：{'已送达' if ok else '失败，详见 ' + str(mail.log_path(cfg))}")
+        return 0 if ok else 1
+
+    if args.send:
+        path = outbox.enqueue(cfg, "manual", args.send, args.body, secrets=secrets)
+        if path is None:
+            print("邮箱未配置，信件没进队列（原因见 logs/mail.log）", file=sys.stderr)
+            return 1
+        print(f"已入队 {path.name}")
+        args.drain = True
+
+    if args.drain:
+        counts = outbox.drain(cfg, secrets=secrets)
+        rest = outbox.status(cfg)
+        print(json.dumps({**counts, "pending": rest["pending"], "dead": rest["dead"]},
+                         ensure_ascii=False))
+        return 0 if counts["failed"] == 0 and counts["dead"] == 0 else 1
+
+    if mc is None:
+        print("邮箱未配置：复制 config/secrets.example.toml 为 config/secrets.toml 后填入 [email]"
+              "（该文件已被 git 忽略）")
+        return 1
+    print(f"SMTP        {mc.server}:{mc.port}  超时 {mail.SMTP_TIMEOUT}s  重试 {mail.SMTP_ATTEMPTS} 次")
+    print(f"发件 → 收件 {mc.username} → {mc.receiver}")
+    print(f"发信日志    {mail.log_path(cfg)}")
+    print(f"队列        待发 {queue['pending']}  发送中 {queue['sending']}  死信 {queue['dead']}  "
+          f"排空进程 {'在跑' if queue['running'] else '空闲'}")
+    print("触发点      调仓信号 / 成交 / 风险告警（同一原因一小时内只报一次）")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="batrader", description="Binance 动量轮动策略回测/执行系统")
     p.add_argument("--config", default=None, help="配置文件路径，默认 config/strategy.toml")
@@ -358,6 +405,14 @@ def build_parser() -> argparse.ArgumentParser:
 
     d = sub.add_parser("doctor", help="检查配置/密钥/数据")
     d.set_defaults(func=cmd_doctor)
+
+    m = sub.add_parser("mail", help="邮件通道自检 / 手工发信 / 排空队列")
+    m.add_argument("--check", action="store_true", help="只打印配置与队列状态（默认行为）")
+    m.add_argument("--test", action="store_true", help="前台发一封探针邮件，验证 SMTP 是否真能通")
+    m.add_argument("--send", default=None, metavar="主题", help="入队一封手工信件并立即排空")
+    m.add_argument("--body", default="", help="--send 的正文")
+    m.add_argument("--drain", action="store_true", help="排空队列里积压的信件")
+    m.set_defaults(func=cmd_mail)
 
     st = sub.add_parser("status", help="打印数据清单")
     st.set_defaults(func=cmd_status)

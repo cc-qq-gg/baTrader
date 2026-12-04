@@ -16,6 +16,7 @@ uv run batrader validate          # 完整性校验（网格、缺口、OHLC、�
 uv run batrader backtest          # 跑 10bp/20bp 两档回测，落盘 data/backtest/
 uv run batrader signal            # 打印最后一根已收盘 bar 的信号
 uv run batrader serve             # http://127.0.0.1:8770/ 本地看板
+uv run batrader mail --check      # 告警邮箱配置与队列积压（不联网）
 ```
 
 ## 本地看板
@@ -85,6 +86,47 @@ uv run batrader resume              # 解除停机
 纸面撮合按成交额逐笔收费，与回测的 `Σ|Δw|` 口径存在二阶差异；
 真实数据 6.2 年全量回放与 10bp 回测终值相差约 +0.03%（5,784,956 vs 5,783,113，初始 10,000），
 属于费用扣减顺序差异，不是策略逻辑差异。
+
+## 邮件告警
+
+内核移植自 quantauto 的 `send_email.py`（显式 15s 建连超时 + 3 次退避重试 + 同主题限流 +
+逐条投递日志），分三层，密钥只读 `config/secrets.toml` 的 `[email]`：
+
+- `notify/mail.py` 投递：SMTP 失败默认不上抛，只写 `logs/mail.log`
+  （`no_config / queued / skipped_rate_limit / sent / send_error`），限流状态落
+  `logs/mail_recent.json`（排空进程每次都是新解释器，内存缓存等于没有）。
+- `notify/outbox.py` 队列：`data/state/outbox/{pending,sending,dead}`，
+  认领靠 `os.rename` 的原子性，两个排空进程同时跑也不会重发；失败按 `attempts` 回队，
+  5 次进死信；`sending/` 里超过 1800s 的残file由下次唤醒回收。
+- `notify/hooks.py` 触发点：把执行事件翻译成信件，再入队并 `Popen` 一个
+  `python -m batrader.notify.outbox <config>` 子进程排空。
+
+**为什么不让引擎直接发信**：最坏 3×15s 超时 + 退避 ≈ 50s，会吃掉 4h 调仓窗口。
+现在交易路径上只有一次本地写文件 + 一次 `Popen`，实测 **≈1ms/封**（含 spawn ≈5ms），
+SMTP 的延迟与重试全部挡在子进程里；`outbox/drainer.json` 保证同时只有一个排空进程。
+
+三类触发点（纸面与实盘同一套）：
+
+| 类别 | 主题样式 | 说明 |
+| --- | --- | --- |
+| 调仓信号 | `实盘 调仓 2026-12-04 08:00 · BTCUSDT → ETHUSDT` | 目标标的变化时才发，带动量、价格与权益 |
+| 成交 | `实盘 成交 2026-12-04 08:00 · BTCUSDT` | 每条成交腿一封（含数量、成交价、费用、滑点 bps）；断线后查回的成交同样发信 |
+| 风险/异常 | `实盘 告警 stale_live_data` | kill switch、无数据/数据陈旧、行情或账户接口异常、对账漂移、挂单未确认、下单结果未知、订单被拒，以及调度器 tick 异常 |
+
+告警按原因冷却 3600s（`logs/mail_alerts.json`）：调度器每 300s 醒一次，不去重会被同一故障刷爆。
+`--dry-run` 演练发的信前缀是 `纸面演练`，`PaperEngine` 是 `纸面`，实盘是 `实盘`。
+`backtest`/`paper --replay` 全程静默（上万根历史 bar 一封都不该发）。
+发信是旁路：队列写失败（磁盘满、权限错）只记 `enqueue_error`，绝不打断下单与落盘。
+
+```bash
+uv run batrader mail --check              # 配置摘要 + 队列积压，不联网（默认动作）
+uv run batrader mail --test               # 前台发一封探针，验证 SMTP 真能通
+uv run batrader mail --send "标题" --body "正文"   # 入队一封手工信并立即排空
+uv run batrader mail --drain              # 排空积压；有失败/死信返回非 0
+```
+
+**未接**：进程心跳丢失告警。`heartbeat.json` 只有写入方，调度器进程本身死了就没人发信，
+需要外部看门狗（launchd/cron 检查心跳时间戳）才能覆盖，留作后续。
 
 ## 测试
 
@@ -171,6 +213,9 @@ src/batrader/
   execution/exchange.py     ccxt 适配、交易规则取整、幂等下单与成交确认
   execution/live.py         实盘引擎：最近收盘 bar、部分成交恢复、余额对账与漂移拦截
   execution/scheduler.py    轮询调度与心跳
+  notify/mail.py            SMTP 投递内核：超时、退避重试、同主题限流、投递日志
+  notify/outbox.py          发信队列与子进程排空（pending/sending/dead）
+  notify/hooks.py           调仓/成交/风险三类触发点，把事件翻译成信件
   web/app.py + templates/   本地看板（标准页 + /api/momentum 数据接口）
   web/static/vendor/        lightweight-charts 静态分发
   cli.py                    命令行入口
@@ -190,6 +235,8 @@ tests/                      pytest（信号/回测/校验/解析/页面）
 应用日志在 `logs/batrader.log`（滚动 5×5MB）。
 成交流水另有 `data/state/journal.jsonl`（纸面）/ `live_journal*.jsonl`（实盘），
 字段含 `clientOrderId`、成交价、费用、信号收盘价、滑点 bps、调仓前后权益。
+发信侧留痕在 `logs/mail.log`（逐条投递）、`logs/mail_alerts.json`（告警冷却）、
+`logs/mail_recent.json`（同主题限流）与 `data/state/outbox/`（待发队列）。
 
 ## 密钥
 
@@ -199,13 +246,24 @@ tests/                      pytest（信号/回测/校验/解析/页面）
 [binance]
 api_key = "..."
 secret = "..."
+
+[email]
+smtp_server = "smtp.163.com"
+smtp_port = 465
+username = "..."      # SMTP 登录用的发件邮箱
+password = "..."      # 授权码，不是邮箱登录密码
+receiver = "..."
+enabled = true        # 置 false 可临时停发信而不删密钥
 ```
 
-L1 回测与 L2 纸面不需要密钥；L3 实盘（含 testnet）才读取。当前默认 `mode = "paper"`。
+L1 回测与 L2 纸面不需要 Binance 密钥；L3 实盘（含 testnet）才读取。当前默认 `mode = "paper"`。
+`[email]` 缺失或留着 `REPLACE_ME` 时发信整体关闭，引擎只在 `logs/mail.log` 记 `skipped_no_config`。
 
 ## 路线
 
 - **L2（已完成）**：纸面执行器 + 4h 调度 + 状态机 + 幂等 + 对账 + kill switch。
 - **L3（已完成）**：ccxt 实盘适配、交易规则取整、重试与幂等 clientOrderId、
   部分成交恢复、余额对账与漂移拦截、testnet 默认与主网显式确认、dry-run 演练。
-- **后续**：实盘告警（Telegram/邮件）、订单簿/限价单、独立风控覆盖层、长跑对账报表。
+- **L3.5（已完成）**：调仓/成交/风险三类邮件告警，发信走 outbox + 独立子进程，不吃交易路径。
+- **后续**：进程心跳丢失的外部看门狗（调度器自己死了就发不出信）、订单簿/限价单、
+  独立风控覆盖层、长跑对账报表。

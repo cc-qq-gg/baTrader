@@ -13,8 +13,9 @@ from email import message_from_string
 
 import pytest
 
+from batrader import cli
 from batrader.config import load_config
-from batrader.notify import mail
+from batrader.notify import mail, outbox
 
 TOML = """
 [strategy]
@@ -229,3 +230,59 @@ def _logins_of(env):
 def _last_smtp(env):
     # FakeSMTP 实例被 monkeypatch 覆盖在 mail.smtplib.SMTP_SSL 上
     return mail.smtplib.SMTP_SSL
+
+
+# ---------- CLI：batrader mail ----------
+
+def _cli(tmp_path, monkeypatch, *, secrets=SECRETS, outcomes=(True,)):
+    """把 CLI 的密钥来源、发信日志与 SMTP 全换成替身：cmd_mail 的返回值就是退出码。"""
+    cfg = _cfg(tmp_path)
+    log = []
+    monkeypatch.setattr(cli, "load_secrets", lambda *a, **k: secrets)
+    monkeypatch.setattr(mail, "load_secrets", lambda *a, **k: secrets)
+    monkeypatch.setattr(mail, "log_path", lambda _cfg: tmp_path / "mail.log")
+    monkeypatch.setattr(mail.time, "sleep", lambda s: None)
+    monkeypatch.setattr(mail.smtplib, "SMTP_SSL", FakeSMTP(list(outcomes), log))
+    return cfg, log
+
+
+def test_mail_check_reports_missing_config(tmp_path, monkeypatch, capsys):
+    cfg, _ = _cli(tmp_path, monkeypatch, secrets={})
+
+    assert cli.main(["--config", str(cfg.path), "mail", "--check"]) == 1
+    assert "未配置" in capsys.readouterr().out
+
+
+def test_mail_check_hides_password(tmp_path, monkeypatch, capsys):
+    cfg, _ = _cli(tmp_path, monkeypatch)
+
+    assert cli.main(["--config", str(cfg.path), "mail", "--check"]) == 0
+    out = capsys.readouterr().out
+    assert "smtp.example.com" in out and "owner@example.com" in out
+    assert "s3cr3t-passcode" not in out
+
+
+def test_mail_test_sends_probe_and_logs_sent(tmp_path, monkeypatch, capsys):
+    cfg, log = _cli(tmp_path, monkeypatch)
+
+    assert cli.main(["--config", str(cfg.path), "mail", "--test"]) == 0
+    assert log, "--test 必须真建一次 SMTP 连接"
+    assert "status=sent" in (tmp_path / "mail.log").read_text(encoding="utf-8")
+
+
+def test_mail_send_queues_then_drains_in_foreground(tmp_path, monkeypatch):
+    cfg, _ = _cli(tmp_path, monkeypatch)
+
+    assert cli.main(["--config", str(cfg.path), "mail", "--send", "手工提醒",
+                     "--body", "看一眼"]) == 0
+    assert list(outbox.stage_dir(cfg, "pending").glob("*.json")) == []
+    assert "手工提醒" in (tmp_path / "mail.log").read_text(encoding="utf-8")
+
+
+def test_mail_drain_reports_failure_exit_code(tmp_path, monkeypatch, capsys):
+    cfg, _ = _cli(tmp_path, monkeypatch,
+                  outcomes=[OSError("网络断了"), OSError("网络断了"), OSError("网络断了")])
+    outbox.enqueue(cfg, "risk", "待排空", "x", secrets=SECRETS)
+
+    assert cli.main(["--config", str(cfg.path), "mail", "--drain"]) == 1
+    assert '"failed": 1' in capsys.readouterr().out
