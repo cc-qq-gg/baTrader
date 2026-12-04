@@ -125,10 +125,11 @@ def save_state(path: Path, st: PaperState) -> None:
     os.replace(tmp, path)
 
 
-def append_journal(path: Path, rec: dict) -> None:
+def append_journal(path: Path, rec: dict, *, durable: bool = True) -> None:
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a", encoding="utf-8") as fh:
         fh.write(json.dumps(rec, ensure_ascii=False, default=str) + "\n")
         fh.flush()
-        os.fsync(fh.fileno())
+        if durable:
+            os.fsync(fh.fileno())

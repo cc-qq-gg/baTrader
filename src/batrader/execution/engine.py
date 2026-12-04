@@ -13,7 +13,7 @@ import pandas as pd
 from ..config import AppConfig
 from ..data.pipeline import load_panel
 from ..data.validate import interval_ms
-from ..logging_setup import AuditLog
+from ..logging_setup import AuditLog, utc_now_iso
 from ..strategy.momentum import compute_momentum, compute_weights
 from .broker import Fill, PaperBroker
 from .state import PaperState, append_journal, load_state, save_state
@@ -48,10 +48,12 @@ class PaperEngine:
         self.audit = audit
         self.state_path = Path(cfg.data.state_dir) / "paper_state.json"
         self.journal_path = Path(cfg.data.state_dir) / "journal.jsonl"
+        self.equity_path = Path(cfg.data.state_dir) / "equity.jsonl"
         self.kill_path = Path(cfg.data.state_dir) / "KILL"
         self.heartbeat_path = Path(cfg.data.state_dir) / "heartbeat.json"
         self.fee_bps = cfg.execution.paper_fee_bps if fee_bps is None else fee_bps
         self.slippage_bps = cfg.execution.paper_slippage_bps if slippage_bps is None else slippage_bps
+        self._durable = True
 
     # ---------- state ----------
 
@@ -147,6 +149,10 @@ class PaperEngine:
             target_set = sorted(target)
             changed = target_set != sorted(st.last_target)
 
+            self._audit(
+                "signal", "bar_snapshot", previous=sorted(st.last_target),
+                **_bar_snapshot(momentum, weights, bar, self.cfg),
+            )
             if changed:
                 self._audit(
                     "signal", "bar_decision", bar=str(bar), target=target_set or ["USDT"],
@@ -154,9 +160,13 @@ class PaperEngine:
                     momentum={s: round(float(momentum.at[bar, s]), 6) for s in target if pd.notna(momentum.at[bar, s])},
                 )
 
+            equity_before = broker.equity(prices)
             if target_set or st.positions:
                 fills = broker.rebalance(target, prices)
-                self._apply_fills(st, fills, bar, broker.equity(prices))
+                self._apply_fills(
+                    st, fills, bar, broker.equity(prices),
+                    prices=prices, target=target_set, equity_before=equity_before,
+                )
                 result.fills.extend(f.to_dict() for f in fills)
 
             st.last_bar = str(bar)
@@ -165,6 +175,7 @@ class PaperEngine:
             st.positions = dict(broker.positions)
             eq = broker.equity(prices)
             _push_equity(st, str(bar), eq)
+            _append_equity(self.equity_path, st, bar, prices, eq, durable=self._durable)
             save_state(self.state_path, st)
             result.processed += 1
 
@@ -179,23 +190,37 @@ class PaperEngine:
         assert st is not None
         st.last_bar = None
         self.save(st)
-        return self.step(panel, now=now, bootstrap="first", check_staleness=False, limit_pending=False)
+        # 全量回放会写上万行日志/权益流水，逐行 fsync 过慢；仍逐行 flush，进程内可读
+        self._durable = False
+        try:
+            return self.step(panel, now=now, bootstrap="first", check_staleness=False, limit_pending=False)
+        finally:
+            self._durable = True
 
     # ---------- helpers ----------
 
     def _prices(self, panel: pd.DataFrame, bar) -> dict[str, float]:
         return {s: float(panel.at[bar, s]) for s in panel.columns if pd.notna(panel.at[bar, s])}
 
-    def _apply_fills(self, st: PaperState, fills: list[Fill], bar, equity_after: float) -> None:
+    def _apply_fills(self, st: PaperState, fills: list[Fill], bar, equity_after: float, *,
+                     prices: dict[str, float], target: list[str], equity_before: float) -> None:
         for f in fills:
             st.apply_fill(f.symbol, f.side, f.qty, f.price)
+            signal_close = prices.get(f.symbol)
+            slip = _slippage_bps(f.side, f.price, signal_close)
             rec = {
+                "ts": utc_now_iso(),
                 "bar": str(bar),
+                "signal_bar": str(bar),
+                "signal_close": round(signal_close, 10) if signal_close else None,
+                "slippage_bps": slip,
+                "target_after": sorted(target),
+                "equity_before": round(equity_before, 6),
                 "order_id": _order_id(bar, f),
                 **f.to_dict(),
                 "equity_after": round(equity_after, 6),
             }
-            append_journal(self.journal_path, rec)
+            append_journal(self.journal_path, rec, durable=self._durable)
             st.trades += 1
             st.fees_paid += f.fee
             self._audit("order", "fill", **rec)
@@ -219,7 +244,7 @@ class PaperEngine:
 
     def _audit(self, stage: str, event: str, **payload) -> None:
         if self.audit:
-            self.audit.event(stage, event, **payload)
+            self.audit.event(stage, event, durable=self._durable, **payload)
 
 
 def _order_id(bar, f: Fill) -> str:
@@ -231,3 +256,52 @@ def _push_equity(st: PaperState, bar: str, equity: float) -> None:
     st.equity_curve.append({"t": bar, "v": round(equity, 6)})
     if len(st.equity_curve) > 5000:
         st.equity_curve = st.equity_curve[::2]
+
+
+def _slippage_bps(side: str, fill_price: float, signal_price: float | None) -> float | None:
+    """成交价相对信号收盘价的不利滑点，正数表示吃亏。"""
+    if not signal_price or not fill_price:
+        return None
+    diff = fill_price / signal_price - 1
+    if side == "sell":
+        diff = -diff
+    return round(diff * 1e4, 4)
+
+
+def _bar_snapshot(momentum: pd.DataFrame, weights: pd.DataFrame, bar, cfg: AppConfig) -> dict:
+    """每根已处理 bar 的全标的信号快照，供盘后复盘裁决依据。"""
+    rows = []
+    for sym in momentum.columns:
+        m = momentum.at[bar, sym]
+        w = weights.at[bar, sym] if sym in weights.columns else 0.0
+        rows.append({
+            "symbol": sym,
+            "momentum": round(float(m), 6) if pd.notna(m) else None,
+            "weight": round(float(w), 6) if pd.notna(w) else 0.0,
+        })
+    ranked = sorted(rows, key=lambda r: (r["momentum"] is None, -(r["momentum"] or 0.0)))
+    for i, r in enumerate(ranked, 1):
+        r["rank"] = i if r["momentum"] is not None else None
+    target = sorted(r["symbol"] for r in rows if r["weight"] > 0)
+    return {
+        "bar": str(bar),
+        "rows": rows,
+        "target": target or ["USDT"],
+        "entry": cfg.strategy.entry,
+        "exit": cfg.strategy.exit,
+        "top_k": cfg.strategy.top_k,
+    }
+
+
+def _append_equity(path: Path, st: PaperState, bar, prices: dict[str, float], equity: float, *,
+                   durable: bool = True) -> None:
+    """逐 bar 的不删档权益流水；state.equity_curve 有 5000 点上限，长期回放靠这份文件。"""
+    weights = st.weights(prices)
+    append_journal(path, {
+        "ts": utc_now_iso(),
+        "bar": str(bar),
+        "equity": round(float(equity), 6),
+        "cash": round(float(st.cash), 6),
+        "positions": {k: round(float(v), 10) for k, v in st.positions.items()},
+        "exposure": round(sum(weights.values()), 6),
+    }, durable=durable)

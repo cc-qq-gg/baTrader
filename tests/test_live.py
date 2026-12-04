@@ -11,6 +11,7 @@ from batrader.config import load_config
 from batrader.data.store import COLUMNS, atomic_write_csv
 from batrader.execution.live import LiveEngine
 from batrader.execution.state import PaperState, load_state
+from batrader.logging_setup import AuditLog
 
 TOML = """
 [strategy]
@@ -184,13 +185,13 @@ def _seed_local(cfg, panel: pd.DataFrame) -> None:
         atomic_write_csv(df, cfg.data.klines_path(symbol))
 
 
-def _engine(cfg, client, *, delayed=False, monkeyclock=None):
+def _engine(cfg, client, *, delayed=False, monkeyclock=None, audit=None):
     from batrader.execution.exchange import BinanceExchange
 
     client.delayed = delayed
     sleep = (lambda s: monkeyclock.update(t=monkeyclock["t"] + s)) if monkeyclock else (lambda _: None)
     ex = BinanceExchange(cfg, client=client, sleep=sleep)
-    return LiveEngine(cfg, ex)
+    return LiveEngine(cfg, ex, audit)
 
 
 def _now_after(panel: pd.DataFrame, hours: float = 5.0):
@@ -502,3 +503,65 @@ def test_live_fetch_keeps_closed_bar_covered_by_local_csv(tmp_path):
 
     assert res.processed == 1
     assert engine.load().last_bar == str(panel.index[-1])
+
+
+def _audit_events(tmp_path):
+    rows = []
+    for f in sorted((tmp_path / "logs").glob("audit-*.jsonl")):
+        rows.extend(json.loads(line) for line in f.read_text(encoding="utf-8").splitlines())
+    return rows
+
+
+def test_live_logs_snapshot_submitted_and_equity_flow(tmp_path):
+    cfg = _cfg(tmp_path)
+    panel = _panel()
+    client = FakeClient(panel)
+    engine = _engine(cfg, client, audit=AuditLog(cfg.logging.dir))
+
+    engine.step(panel, now=_now_after(panel))
+
+    events = _audit_events(tmp_path)
+    snaps = [e for e in events if e["stage"] == "signal" and e["event"] == "bar_snapshot"]
+    assert snaps and snaps[0]["rows"], "应记录当根 bar 的全标的动量快照"
+    assert snaps[0]["bar"] == str(panel.index[-1]) and snaps[0]["rows"][0]["rank"] == 1
+
+    submitted = [e for e in events if e["stage"] == "order" and e["event"] == "submitted"]
+    fill = [e for e in events if e["stage"] == "order" and e["event"] == "fill"]
+    assert submitted and fill, "下单提交与成交都应留痕"
+    assert events.index(submitted[0]) < events.index(fill[0]), "submitted 应先于 fill"
+    assert submitted[0]["side"] == "buy"
+
+    rows = [json.loads(x) for x in
+            (tmp_path / "data" / "state" / "equity-live.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert len(rows) == 1
+    assert rows[0]["bar"] == str(panel.index[-1])
+    assert rows[0]["equity"] > 0 and "exposure" in rows[0]
+
+
+def test_live_journal_has_review_fields(tmp_path):
+    cfg = _cfg(tmp_path)
+    panel = _panel()
+    client = FakeClient(panel)
+    engine = _engine(cfg, client)
+
+    engine.step(panel, now=_now_after(panel))
+
+    rec = json.loads((tmp_path / "data" / "state" / "live_journal.jsonl")
+                     .read_text(encoding="utf-8").splitlines()[0])
+    for key in ("ts", "signal_bar", "signal_close", "slippage_bps", "target_after", "equity_before", "equity_after"):
+        assert key in rec, f"实盘成交流水缺少复盘字段 {key}"
+    assert rec["signal_close"] > 0 and rec["target_after"]
+
+
+def test_dry_run_journal_and_equity_enriched(tmp_path):
+    cfg = _cfg(tmp_path)
+    panel = _panel()
+    engine = LiveEngine(cfg, exchange=None, dry_run=True)
+
+    engine.step(panel, now=_now_after(panel))
+
+    rec = json.loads((tmp_path / "data" / "state" / "live_journal.dryrun.jsonl")
+                     .read_text(encoding="utf-8").splitlines()[0])
+    assert rec["dry_run"] is True
+    assert rec["signal_close"] > 0 and rec["target_after"]
+    assert (tmp_path / "data" / "state" / "equity-live.dryrun.jsonl").exists()

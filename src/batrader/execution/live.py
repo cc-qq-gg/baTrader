@@ -11,10 +11,10 @@ import pandas as pd
 from ..config import AppConfig
 from ..data.pipeline import load_panel
 from ..data.validate import interval_ms
-from ..logging_setup import AuditLog
+from ..logging_setup import AuditLog, utc_now_iso
 from ..strategy.momentum import compute_momentum, compute_weights
 from .broker import PaperBroker
-from .engine import StepResult, _now, _push_equity
+from .engine import StepResult, _append_equity, _bar_snapshot, _now, _push_equity, _slippage_bps
 from .exchange import BinanceExchange, ExchangeError, OrderResult, client_order_id
 from .state import PaperState, append_journal, load_state, save_state
 
@@ -37,6 +37,7 @@ class LiveEngine:
         suffix = ".dryrun" if dry_run else ""
         self.state_path = Path(cfg.data.state_dir) / f"live_state{suffix}.json"
         self.journal_path = Path(cfg.data.state_dir) / f"live_journal{suffix}.jsonl"
+        self.equity_path = Path(cfg.data.state_dir) / f"equity-live{suffix}.jsonl"
         self.heartbeat_path = Path(cfg.data.state_dir) / f"heartbeat-live{suffix}.json"
         self.kill_path = Path(cfg.data.state_dir) / "KILL"
         self.quote = cfg.execution.quote_currency
@@ -143,6 +144,10 @@ class LiveEngine:
             row = weights.loc[bar]
             target = {s: float(w) for s, w in row.items() if w > 0 and s in bar_prices}
             target_set = sorted(target)
+            self._audit(
+                "signal", "bar_snapshot", previous=sorted(st.last_target),
+                **_bar_snapshot(momentum, weights, bar, self.cfg),
+            )
             if target_set != sorted(st.last_target):
                 self._audit(
                     "signal", "bar_decision", bar=str(bar), target=target_set or ["USDT"],
@@ -171,6 +176,7 @@ class LiveEngine:
             st.last_target = target_set
             equity = self._local_equity(st, bar_prices)
             _push_equity(st, str(bar), equity)
+            _append_equity(self.equity_path, st, bar, bar_prices, equity)
             self.save(st)
             result.processed += 1
             result.equity = equity
@@ -272,7 +278,7 @@ class LiveEngine:
                 self._audit("order", "skip", reason="dust", symbol=sym, side="sell", notional=round(notional, 6))
                 continue
             cid = client_order_id(bar, sym, "sell")
-            res = self._place(st, sym, "sell", qty, cid, price, equity, bar)
+            res = self._place(st, sym, "sell", qty, cid, price, equity, bar, target=sorted(target))
             if res is None or not res.done:
                 return False
 
@@ -300,14 +306,16 @@ class LiveEngine:
                             notional=round(qty * price, 6), min_notional=filters.min_notional)
                 continue
             cid = client_order_id(bar, sym, "buy")
-            res = self._place(st, sym, "buy", qty, cid, price, equity, bar)
+            res = self._place(st, sym, "buy", qty, cid, price, equity, bar, target=sorted(target))
             if res is None or not res.done:
                 return False
             free[self.quote] = max(0.0, free.get(self.quote, 0.0) - res.notional - res.fee_quote)
         return True
 
     def _place(self, st: PaperState, symbol: str, side: str, qty: float, cid: str,
-               price: float, equity: float, bar) -> OrderResult | None:
+               price: float, equity: float, bar, *, target: list[str]) -> OrderResult | None:
+        self._audit("order", "submitted", bar=str(bar), symbol=symbol, side=side, qty=qty,
+                    cid=cid, price=price, target_after=target, dry_run=self.dry_run)
         try:
             res = self.exchange.place_and_wait(symbol, side, qty, cid, price_hint=price)
         except ExchangeError as exc:
@@ -315,15 +323,24 @@ class LiveEngine:
             st.pending_orders.append({
                 "client_order_id": cid, "symbol": symbol, "side": side, "qty": qty,
                 "bar": str(bar), "attempts": 0, "status": "unknown",
+                "signal_close": price, "target_after": target,
             })
             self._audit("order", "unknown", symbol=symbol, side=side, cid=cid, error=str(exc))
             return None
-        self._record_order(st, res, equity, bar)
+        self._record_order(st, res, equity, bar, signal_price=price, target=target)
         return res
 
-    def _record_order(self, st: PaperState, res: OrderResult, equity: float, bar) -> None:
+    def _record_order(self, st: PaperState, res: OrderResult, equity: float, bar, *,
+                      signal_price: float, target: list[str]) -> None:
+        slip = _slippage_bps(res.side, res.avg_price, signal_price)
         rec = {
+            "ts": utc_now_iso(),
             "bar": str(bar),
+            "signal_bar": str(bar),
+            "signal_close": round(signal_price, 10) if signal_price else None,
+            "slippage_bps": slip,
+            "target_after": sorted(target),
+            "equity_before": round(equity, 6),
             **res.to_dict(),
             "equity_after": round(equity, 6),
             "dry_run": self.dry_run,
@@ -346,6 +363,7 @@ class LiveEngine:
                     "symbol": res.symbol, "side": res.side, "qty": res.requested_qty,
                     "bar": str(bar), "attempts": 0, "status": res.status,
                     "applied_filled": res.filled_qty, "applied_fee": res.fee_quote,
+                    "signal_close": signal_price, "target_after": sorted(target),
                 })
             self._audit("order", "pending", **rec)
 
@@ -369,7 +387,17 @@ class LiveEngine:
                 st.apply_fill(p["symbol"], p["side"], new_filled, res.avg_price)
                 st.trades += 1
                 st.fees_paid += new_fee
-                append_journal(self.journal_path, {"bar": p.get("bar"), "recovered": True, **res.to_dict()})
+                signal_close = p.get("signal_close")
+                append_journal(self.journal_path, {
+                    "ts": utc_now_iso(),
+                    "bar": p.get("bar"),
+                    "signal_bar": p.get("bar"),
+                    "signal_close": signal_close,
+                    "slippage_bps": _slippage_bps(res.side, res.avg_price, signal_close),
+                    "target_after": p.get("target_after") or [],
+                    "recovered": True,
+                    **res.to_dict(),
+                })
                 self._audit("order", "recovered_fill", **res.to_dict())
             if res.failed:
                 self._audit("order", "rejected", **res.to_dict())
@@ -389,13 +417,21 @@ class LiveEngine:
                            bar) -> list[dict]:
         self._broker.cash = st.cash
         self._broker.positions = dict(st.positions)
+        equity_before = self._broker.equity(prices)
         fills = self._broker.rebalance(target, prices)
         equity = self._broker.equity(prices)
         out: list[dict] = []
         for f in fills:
             st.apply_fill(f.symbol, f.side, f.qty, f.price)
+            signal_close = prices.get(f.symbol)
             rec = {
+                "ts": utc_now_iso(),
                 "bar": str(bar),
+                "signal_bar": str(bar),
+                "signal_close": round(signal_close, 10) if signal_close else None,
+                "slippage_bps": _slippage_bps(f.side, f.price, signal_close),
+                "target_after": sorted(target),
+                "equity_before": round(equity_before, 6),
                 "client_order_id": client_order_id(bar, f.symbol, f.side),
                 **f.to_dict(),
                 "equity_after": round(equity, 6),

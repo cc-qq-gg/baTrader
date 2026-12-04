@@ -66,7 +66,8 @@ uv run batrader resume              # 解除停机
 - **停机开关**：`data/state/KILL` 存在时 `step` 直接跳过并写审计（`kill_switch:<reason>`）。
 - **数据时效**：末根超过 `max_staleness_hours` 拒绝交易（`stale_data`）；全量回放显式绕过。
 - **对账**：每个 step 结束核对 `cash/positions/equity` 与内存撮合器一致，写 `reconcile/ok|drift`。
-- **WAL**：每笔成交先写 `data/state/journal.jsonl`（含 `order_id` 与 `equity_after`），再落状态快照。
+- **WAL**：每笔成交先写 `data/state/journal.jsonl`（含 `order_id`、`ts`、信号 bar/收盘价、滑点、调仓前后权益），再落状态快照。
+- **权益流水**：每处理一根 bar 追加 `data/state/equity.jsonl`（纸面）/ `equity-live*.jsonl`（实盘），不删档，避免 `equity_curve` 5000 点上限丢失长期曲线。
 - **心跳**：`data/state/heartbeat.json` 记录调度轮次与状态，页面可见。
 
 纸面撮合按成交额逐笔收费，与回测的 `Σ|Δw|` 口径存在二阶差异；
@@ -168,13 +169,15 @@ tests/                      pytest（信号/回测/校验/解析/页面）
 
 每个环节都写 JSONL（`logs/audit-YYYYMMDD.jsonl`，含 `run_id` 与递增 `seq`）：
 `fetch`（start/progress/done）、`clean`（merged）、`validate`（result）、
-`signal`（panel_ready/backtest_done/snapshot/bar_decision）、
-`order`（fill/pending/pending_unresolved/recovered_fill/rejected/skip/unknown）、
+`signal`（panel_ready/backtest_done/snapshot/bar_decision/**bar_snapshot**）、
+`order`（**submitted**/fill/pending/pending_unresolved/recovered_fill/rejected/skip/unknown）、
 `reconcile`（ok/drift/state_ok/sync）、`execution`（bootstrap/skip/reset/catchup_trim/live_skip_bars）、
 `exchange`（client_ready/order_created/order_settled/order_timeout/order_retry/retry/panel_error）、
 `scheduler`（start/tick/stop/error）。
+`bar_snapshot` 每根已处理 bar 都写，含全标的动量、排名、权重、目标与开平阈值，用于盘后复盘。
 应用日志在 `logs/batrader.log`（滚动 5×5MB）。
-实盘订单流水另有 `data/state/live_journal.jsonl`（含 clientOrderId、成交价、费用、权益）。
+成交流水另有 `data/state/journal.jsonl`（纸面）/ `live_journal*.jsonl`（实盘），
+字段含 `clientOrderId`、成交价、费用、信号收盘价、滑点 bps、调仓前后权益。
 
 ## 密钥
 

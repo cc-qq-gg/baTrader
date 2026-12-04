@@ -55,7 +55,7 @@ class AuditLog:
     def _path(self) -> Path:
         return self.log_dir / f"audit-{datetime.now(timezone.utc):%Y%m%d}.jsonl"
 
-    def event(self, stage: str, event: str, **payload: Any) -> dict:
+    def event(self, stage: str, event: str, *, durable: bool = True, **payload: Any) -> dict:
         self.seq += 1
         rec = {
             "ts": utc_now_iso(),
@@ -68,7 +68,8 @@ class AuditLog:
         with self._path().open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(rec, ensure_ascii=False, default=str) + "\n")
             fh.flush()
-            os.fsync(fh.fileno())
+            if durable:
+                os.fsync(fh.fileno())
         if self.echo is not None:
             self.echo.info("%s/%s %s", stage, event, json.dumps(_jsonable(payload), ensure_ascii=False, default=str))
         return rec

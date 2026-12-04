@@ -8,6 +8,7 @@ import pytest
 
 from batrader.config import load_config
 from batrader.execution.engine import PaperEngine
+from batrader.logging_setup import AuditLog
 from batrader.strategy.backtest import run_backtest
 
 TOML = """
@@ -170,3 +171,48 @@ def test_replay_is_deterministic(tmp_path):
     assert s1.trades == s2.trades
     assert s1.cash == pytest.approx(s2.cash)
     assert s1.positions.keys() == s2.positions.keys()
+
+
+def _audit_events(tmp_path):
+    rows = []
+    for f in sorted((tmp_path / "logs").glob("audit-*.jsonl")):
+        rows.extend(json.loads(line) for line in f.read_text(encoding="utf-8").splitlines())
+    return rows
+
+
+def test_bar_snapshot_and_equity_flow_every_processed_bar(tmp_path):
+    cfg = _cfg(tmp_path)
+    panel = _panel(120)
+    engine = PaperEngine(cfg, audit=AuditLog(cfg.logging.dir))
+    res = engine.replay(panel)
+    assert res.processed == len(panel)
+
+    snaps = [e for e in _audit_events(tmp_path) if e["stage"] == "signal" and e["event"] == "bar_snapshot"]
+    assert len(snaps) == len(panel), "每处理一根 bar 都应落快照"
+    first = snaps[0]
+    assert first["bar"] == str(panel.index[0])
+    assert {r["symbol"] for r in first["rows"]} == {"BTCUSDT", "ETHUSDT"}
+    assert all("momentum" in r and "rank" in r and "weight" in r for r in first["rows"])
+    assert first["entry"] == cfg.strategy.entry and first["top_k"] == cfg.strategy.top_k
+
+    rows = [json.loads(x) for x in
+            (tmp_path / "data" / "state" / "equity.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert len(rows) == len(panel), "每处理一根 bar 都应落权益流水"
+    assert rows[-1]["bar"] == str(panel.index[-1])
+    assert rows[-1]["equity"] == pytest.approx(res.equity)
+    assert rows[-1]["cash"] >= 0 and "positions" in rows[-1] and "exposure" in rows[-1]
+
+
+def test_fill_journal_has_review_fields(tmp_path):
+    cfg = _cfg(tmp_path)
+    engine = PaperEngine(cfg)
+    engine.replay(_panel(120))
+
+    lines = (tmp_path / "data" / "state" / "journal.jsonl").read_text(encoding="utf-8").splitlines()
+    assert lines
+    rec = json.loads(lines[0])
+    for key in ("ts", "signal_bar", "signal_close", "slippage_bps", "target_after", "equity_before", "equity_after"):
+        assert key in rec, f"成交流水缺少复盘字段 {key}"
+    assert rec["signal_close"] > 0
+    assert rec["target_after"]
+    assert rec["slippage_bps"] == pytest.approx(0.0)
