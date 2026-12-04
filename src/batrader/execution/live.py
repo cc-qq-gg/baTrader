@@ -330,6 +330,7 @@ class LiveEngine:
         }
         append_journal(self.journal_path, rec)
         if res.filled_qty > 0:
+            st.apply_fill(res.symbol, res.side, res.filled_qty, res.avg_price)
             st.trades += 1
             st.fees_paid += res.fee_quote
             self._audit("order", "fill", **rec)
@@ -365,6 +366,7 @@ class LiveEngine:
             new_filled = max(0.0, res.filled_qty - float(p.get("applied_filled", 0.0)))
             new_fee = max(0.0, res.fee_quote - float(p.get("applied_fee", 0.0)))
             if new_filled > 0:
+                st.apply_fill(p["symbol"], p["side"], new_filled, res.avg_price)
                 st.trades += 1
                 st.fees_paid += new_fee
                 append_journal(self.journal_path, {"bar": p.get("bar"), "recovered": True, **res.to_dict()})
@@ -391,6 +393,7 @@ class LiveEngine:
         equity = self._broker.equity(prices)
         out: list[dict] = []
         for f in fills:
+            st.apply_fill(f.symbol, f.side, f.qty, f.price)
             rec = {
                 "bar": str(bar),
                 "client_order_id": client_order_id(bar, f.symbol, f.side),
@@ -475,6 +478,8 @@ class LiveEngine:
         st.cash = float(free.get(self.quote, 0.0))
         st.positions = {s: float(total.get(self._base(s), 0.0)) for s in self.cfg.strategy.universe
                         if float(total.get(self._base(s), 0.0)) > 0}
+        # 交易所余额是权威数量；成本价仅保留本进程能追踪的仓位
+        st.avg_cost = {s: c for s, c in st.avg_cost.items() if s in st.positions}
         missing = [s for s in st.positions if s not in prices]
         if missing:
             self._audit("reconcile", "missing_price", symbols=missing)

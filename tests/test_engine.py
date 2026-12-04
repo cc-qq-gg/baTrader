@@ -71,6 +71,20 @@ def test_replay_matches_backtest(tmp_path):
     assert res.fills
 
 
+def test_replay_tracks_avg_cost(tmp_path):
+    cfg = _cfg(tmp_path)
+    panel = _panel()
+    engine = PaperEngine(cfg)
+    engine.replay(panel)
+
+    st = engine.load()
+    assert st.positions
+    held = next(iter(st.positions))
+    cost = st.avg_cost.get(held)
+    assert cost is not None and cost > 0
+    assert panel[held].min() <= cost <= panel[held].max(), "成本价应落在该标的历史价格区间内"
+
+
 def test_idempotent_step(tmp_path):
     cfg = _cfg(tmp_path)
     panel = _panel()

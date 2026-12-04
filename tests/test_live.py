@@ -218,6 +218,47 @@ def test_live_buys_on_latest_signal_and_syncs_balance(tmp_path):
     assert rec["client_order_id"] and rec["side"] == "buy"
 
 
+def test_live_records_avg_cost_on_fill(tmp_path):
+    cfg = _cfg(tmp_path)
+    panel = _panel()
+    client = FakeClient(panel)
+    engine = _engine(cfg, client)
+
+    engine.step(panel, now=_now_after(panel))
+
+    st = engine.load()
+    assert st.positions.get("BTCUSDT", 0) > 0
+    assert st.avg_cost["BTCUSDT"] == pytest.approx(float(panel["BTCUSDT"].iloc[-1]), rel=1e-9)
+
+
+def test_live_clears_avg_cost_on_full_exit(tmp_path):
+    cfg = _cfg(tmp_path)
+    panel = _panel()
+    client = FakeClient(panel)
+    engine = _engine(cfg, client)
+    engine.step(panel, now=_now_after(panel))
+    assert engine.load().avg_cost.get("BTCUSDT", 0) > 0
+
+    crashed = _panel(crash=6)
+    engine.step(crashed, now=_now_after(crashed))
+
+    st = engine.load()
+    assert st.positions == {}
+    assert "BTCUSDT" not in st.avg_cost
+
+
+def test_dry_run_tracks_avg_cost(tmp_path):
+    cfg = _cfg(tmp_path)
+    panel = _panel()
+    engine = LiveEngine(cfg, exchange=None, dry_run=True)
+
+    engine.step(panel, now=_now_after(panel))
+
+    st = load_state(tmp_path / "data" / "state" / "live_state.dryrun.json")
+    assert st is not None
+    assert st.avg_cost.get("BTCUSDT", 0) > 0
+
+
 def test_live_second_tick_is_idempotent(tmp_path):
     cfg = _cfg(tmp_path)
     panel = _panel()

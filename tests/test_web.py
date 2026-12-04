@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import numpy as np
 import pandas as pd
+import pytest
 from fastapi.testclient import TestClient
 
 from batrader.config import load_config
+from batrader.execution.state import PaperState, save_state
 from batrader.strategy.backtest import run_and_save
 from batrader.web.app import create_app
 
@@ -153,3 +155,77 @@ def test_dashboard_renders_live_state(tmp_path):
     assert "bt1234567890" in body
     assert "待确认订单" in body
     assert "对账漂移" in body
+
+
+def _trend_panel(n: int = 300) -> pd.DataFrame:
+    idx = pd.date_range("2020-01-01", periods=n, freq="4h")
+    t = np.arange(n)
+    a = 100 * np.exp(0.004 * t)
+    b = 100 * np.exp(-0.004 * t)
+    return pd.DataFrame({"BTCUSDT": a, "ETHUSDT": b}, index=idx)
+
+
+def _seed_klines(cfg, panel: pd.DataFrame) -> None:
+    from batrader.data.store import COLUMNS, atomic_write_csv
+
+    for sym in panel.columns:
+        close = panel[sym].astype(float)
+        df = pd.DataFrame({
+            "candle_begin_time": panel.index,
+            "open": close.to_numpy(),
+            "high": close.to_numpy(),
+            "low": close.to_numpy(),
+            "close": close.to_numpy(),
+            "volume": 1.0,
+        })[COLUMNS]
+        atomic_write_csv(df, cfg.data.klines_path(sym))
+
+
+def test_api_momentum_open_episode_has_prices(tmp_path):
+    cfg = _cfg(tmp_path)
+    panel = _trend_panel()
+    _seed_klines(cfg, panel)
+    run_and_save(cfg, panel)
+
+    data = TestClient(create_app(cfg)).get("/api/momentum").json()
+    opened = [e for e in data["episodes"] if e["open"]]
+    assert opened, "趋势面板末根应仍持仓，应留有一个开放交易段"
+    ep = opened[-1]
+    entry_px = float(panel["BTCUSDT"].loc[pd.Timestamp(ep["entry"])])
+    mark_px = float(panel["BTCUSDT"].iloc[-1])
+    assert ep["entry_price"] == pytest.approx(entry_px, rel=1e-9)
+    assert ep["mark_price"] == pytest.approx(mark_px, rel=1e-9)
+    assert ep["mark_time"] == data["data_last"]
+    assert ep["return"] == pytest.approx(mark_px / entry_px - 1, rel=1e-6)
+
+    closed = [e for e in data["episodes"] if not e["open"]]
+    if closed:
+        assert closed[0]["entry_price"] and closed[0]["exit_price"], "已平仓段也应有参考价"
+
+
+def test_dashboard_shows_positions_detail(tmp_path):
+    cfg = _cfg(tmp_path)
+    panel = _trend_panel()
+    _seed_klines(cfg, panel)
+    st = PaperState(cash=1000.0, capital=10000.0, last_bar=str(panel.index[-2]))
+    st.positions = {"BTCUSDT": 0.5}
+    st.avg_cost = {"BTCUSDT": float(panel["BTCUSDT"].iloc[-1]) * 0.8}
+    save_state(cfg.data.state_dir / "paper_state.json", st)
+
+    body = TestClient(create_app(cfg)).get("/").text
+    assert "持仓明细" in body
+    assert "成本" in body and "现价" in body and "浮动盈亏" in body
+    assert "25.00%" in body  # 最新价 / 成本价 - 1
+
+
+def test_dashboard_positions_detail_tolerates_missing_cost(tmp_path):
+    cfg = _cfg(tmp_path)
+    panel = _trend_panel()
+    _seed_klines(cfg, panel)
+    st = PaperState(cash=1000.0, capital=10000.0)
+    st.positions = {"BTCUSDT": 0.1}
+    save_state(cfg.data.state_dir / "paper_state.json", st)
+
+    body = TestClient(create_app(cfg)).get("/").text
+    assert "持仓明细" in body
+    assert "—" in body, "没有成本价时应显示占位而不是报错"

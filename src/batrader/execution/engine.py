@@ -188,6 +188,7 @@ class PaperEngine:
 
     def _apply_fills(self, st: PaperState, fills: list[Fill], bar, equity_after: float) -> None:
         for f in fills:
+            st.apply_fill(f.symbol, f.side, f.qty, f.price)
             rec = {
                 "bar": str(bar),
                 "order_id": _order_id(bar, f),

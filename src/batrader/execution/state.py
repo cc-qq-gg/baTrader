@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
-STATE_VERSION = 2
+STATE_VERSION = 3
 
 
 def _now() -> str:
@@ -27,6 +27,7 @@ class PaperState:
     capital: float = 0.0
     pending_orders: list[dict] = field(default_factory=list)
     last_reconcile: dict | None = None
+    avg_cost: dict[str, float] = field(default_factory=dict)
     updated_at: str = field(default_factory=_now)
     version: int = STATE_VERSION
 
@@ -38,6 +39,26 @@ class PaperState:
                 continue
             total += qty * float(px)
         return total
+
+    def apply_fill(self, symbol: str, side: str, qty: float, price: float) -> None:
+        """按成交维护持仓数量与加权平均成本；部分卖出不改变成本，清仓即删除成本。"""
+        qty = float(qty)
+        price = float(price)
+        if qty <= 0 or price <= 0:
+            return
+        held = float(self.positions.get(symbol, 0.0))
+        if side == "buy":
+            new_qty = held + qty
+            prev_cost = float(self.avg_cost.get(symbol, 0.0))
+            self.avg_cost[symbol] = (prev_cost * held + qty * price) / new_qty
+            self.positions[symbol] = new_qty
+        else:
+            remaining = held - qty
+            if remaining <= 1e-12:
+                self.positions.pop(symbol, None)
+                self.avg_cost.pop(symbol, None)
+            else:
+                self.positions[symbol] = remaining
 
     def weights(self, prices: dict[str, float]) -> dict[str, float]:
         eq = self.equity(prices)
@@ -64,6 +85,7 @@ class PaperState:
             "equity_curve": self.equity_curve,
             "pending_orders": self.pending_orders,
             "last_reconcile": self.last_reconcile,
+            "avg_cost": self.avg_cost,
             "updated_at": self.updated_at,
         }
 
@@ -80,6 +102,7 @@ class PaperState:
             capital=float(d.get("capital", 0.0)),
             pending_orders=list(d.get("pending_orders") or []),
             last_reconcile=d.get("last_reconcile"),
+            avg_cost={k: float(v) for k, v in (d.get("avg_cost") or {}).items()},
             updated_at=d.get("updated_at") or _now(),
             version=int(d.get("version", STATE_VERSION)),
         )

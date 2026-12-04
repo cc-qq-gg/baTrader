@@ -46,3 +46,32 @@ def test_journal_append(tmp_path):
     append_journal(p, {"a": 2})
     rows = [json.loads(x) for x in p.read_text(encoding="utf-8").splitlines()]
     assert [r["a"] for r in rows] == [1, 2]
+
+
+def test_apply_fill_tracks_weighted_avg_cost():
+    st = PaperState(cash=0.0)
+    st.apply_fill("A", "buy", 1.0, 100.0)
+    st.apply_fill("A", "buy", 1.0, 200.0)
+    assert st.positions["A"] == 2.0
+    assert st.avg_cost["A"] == 150.0
+
+    st.apply_fill("A", "sell", 0.5, 300.0)
+    assert st.positions["A"] == 1.5
+    assert st.avg_cost["A"] == 150.0, "部分卖出不改变成本价"
+
+    st.apply_fill("A", "sell", 1.5, 400.0)
+    assert "A" not in st.positions
+    assert "A" not in st.avg_cost, "清仓后不应残留成本价"
+
+
+def test_avg_cost_roundtrip_and_legacy_state(tmp_path):
+    st = PaperState(cash=0.0)
+    st.apply_fill("A", "buy", 2.0, 50.0)
+    save_state(tmp_path / "s.json", st)
+    assert load_state(tmp_path / "s.json").avg_cost == {"A": 50.0}
+
+    legacy = tmp_path / "legacy.json"
+    legacy.write_text(json.dumps({"version": 2, "cash": 1.0, "positions": {"A": 1.0}}), encoding="utf-8")
+    back = load_state(legacy)
+    assert back.positions == {"A": 1.0}
+    assert back.avg_cost == {}, "旧版状态没有成本价应容忍为空"

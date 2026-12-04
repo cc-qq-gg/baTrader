@@ -135,23 +135,71 @@ def current_signal(cfg: AppConfig, panel: pd.DataFrame | None, fallback: dict | 
     return momentum_snapshot(momentum, weights)
 
 
+def _positions_detail(st, prices: dict[str, float]) -> list[dict]:
+    """按最新收盘价给账户持仓估值；没有成本价时对应字段留空，由页面显示占位。"""
+    rows = []
+    for sym, qty in (st.positions or {}).items():
+        price = prices.get(sym)
+        cost = (st.avg_cost or {}).get(sym)
+        value = qty * price if price is not None else None
+        pnl = (price - cost) * qty if price is not None and cost else None
+        pnl_pct = price / cost - 1 if price is not None and cost else None
+        rows.append({
+            "symbol": sym,
+            "qty": qty,
+            "avg_cost": cost,
+            "price": price,
+            "value": value,
+            "pnl": pnl,
+            "pnl_pct": pnl_pct,
+        })
+    return rows
+
+
+def _panel_price(panel: pd.DataFrame | None, symbol: str | None,
+                 ts) -> float | None:
+    if panel is None or panel.empty or not symbol or symbol not in panel.columns or ts is None:
+        return None
+    try:
+        t = pd.Timestamp(ts)
+    except (TypeError, ValueError):
+        return None
+    if t not in panel.index:
+        pos = panel.index.searchsorted(t, side="right") - 1
+        if pos < 0:
+            return None
+        t = panel.index[pos]
+    value = panel.at[t, symbol]
+    return round(float(value), 10) if pd.notna(value) else None
+
+
 def build_momentum_payload(cfg: AppConfig, result: dict, panel: pd.DataFrame | None = None) -> dict:
     if panel is None:
         panel = load_panel_or_none(cfg)
     nav10 = _points(result.get("nav") or [])
     nav20 = _points(result.get("nav_stress") or [])
+    mark_ts = panel.index[-1] if panel is not None and not panel.empty else None
     episodes = []
     for e in result.get("episodes") or []:
+        symbol = e.get("symbol")
+        open_ = bool(e.get("open"))
+        entry_price = _panel_price(panel, symbol, e.get("entry_time"))
+        exit_price = _panel_price(panel, symbol, e.get("exit_time")) if e.get("exit_time") else None
+        mark_price = _panel_price(panel, symbol, mark_ts) if open_ else exit_price
         episodes.append(
             {
-                "symbol": e.get("symbol"),
+                "symbol": symbol,
                 "entry": e.get("entry_time"),
                 "exit": e.get("exit_time"),
                 "entry_ms": _to_ms(e.get("entry_time")),
                 "exit_ms": _to_ms(e.get("exit_time")) if e.get("exit_time") else None,
                 "days": e.get("days"),
                 "return": e.get("return"),
-                "open": bool(e.get("open")),
+                "open": open_,
+                "entry_price": entry_price,
+                "exit_price": exit_price,
+                "mark_price": mark_price,
+                "mark_time": str(mark_ts) if open_ and mark_ts is not None else None,
             }
         )
     main = result.get("main") or {}
@@ -266,6 +314,7 @@ def create_app(cfg: AppConfig | None = None) -> FastAPI:
                 "cash": paper.cash,
                 "ret": equity / paper.capital - 1 if paper.capital else 0,
                 "positions": paper.positions,
+                "positions_detail": _positions_detail(paper, last_prices),
                 "trades": paper.trades,
                 "fees": paper.fees_paid,
                 "last_bar": paper.last_bar,
@@ -284,6 +333,7 @@ def create_app(cfg: AppConfig | None = None) -> FastAPI:
                 "cash": live.cash,
                 "ret": equity / live.capital - 1 if live.capital else 0,
                 "positions": live.positions,
+                "positions_detail": _positions_detail(live, last_prices),
                 "trades": live.trades,
                 "fees": live.fees_paid,
                 "last_bar": live.last_bar,

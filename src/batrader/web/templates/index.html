@@ -123,6 +123,12 @@
   .ydetail{padding:2px 2px 8px}
   .ydetail table{font-size:11px}
   .ydetail .empty{color:var(--dim);font-size:11.5px}
+  .subhead{margin-top:10px;font-size:11px;color:var(--dim);letter-spacing:.04em}
+  .openbox{margin-top:10px;border:1px solid #1b2434;border-radius:9px;background:#0e1521;padding:8px 9px}
+  .openhead{font-size:10.5px;color:var(--dim);letter-spacing:.04em;margin-bottom:6px}
+  .open-row{display:grid;grid-template-columns:auto 1fr auto;gap:6px;align-items:center;padding:3px 0;border-top:1px solid #151f2e}
+  .open-row:first-of-type{border-top:0}
+  .open-row .v{font-variant-numeric:tabular-nums;font-size:12px;font-weight:600}
   .side details.stats{margin-top:10px}
   .side details.stats .kv{margin-top:8px}
 
@@ -257,6 +263,7 @@
     <aside class="card side">
       <div class="panel-head"><b>年度收益</b><span class="hint">点年份看该年交易段</span></div>
       <div class="yearly" id="yearly"></div>
+      <div class="openpos" id="openpos"></div>
       <details class="stats">
         <summary>全样本统计（10bp）</summary>
         <div class="kv">
@@ -328,6 +335,26 @@
         {% if paper.last_target %}{% for s in paper.last_target %}<span class="pill sym">{{ s }}</span> {% endfor %}
         {% else %}<span class="pill cash">USDT 现金</span>{% endif %}
       </div>
+      {% if paper.positions_detail %}
+      <div class="subhead">持仓明细 · 按最新收盘价估值</div>
+      <div class="tablewrap">
+        <table>
+          <thead><tr><th>标的</th><th>数量</th><th>成本</th><th>现价</th><th>市值</th><th>浮动盈亏</th></tr></thead>
+          <tbody>
+            {% for p in paper.positions_detail %}
+            <tr>
+              <td><span class="pill sym">{{ p.symbol }}</span></td>
+              <td class="mono">{{ '%.6g'|format(p.qty) }}</td>
+              <td class="mono">{{ p.avg_cost|num(2) }}</td>
+              <td class="mono">{{ p.price|num(2) }}</td>
+              <td class="mono">{{ p.value|num(2) }}</td>
+              <td class="mono {{ 'pos' if (p.pnl or 0) > 0 else ('neg' if (p.pnl or 0) < 0 else '') }}">{{ p.pnl|num(2) }}{% if p.pnl_pct is not none %}（{{ p.pnl_pct|pct(2) }}）{% endif %}</td>
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+      {% endif %}
       <div class="tiny muted" style="margin-top:6px">
         状态更新 {{ paper.updated_at }}
         {% if heartbeat %} · 调度心跳 {{ heartbeat.ts }}（第 {{ heartbeat.iteration }} 次，{{ heartbeat.status }}）{% endif %}
@@ -362,6 +389,26 @@
       {% if live.last_target %}{% for s in live.last_target %}<span class="pill sym">{{ s }}</span> {% endfor %}
       {% else %}<span class="pill cash">USDT 现金</span>{% endif %}
     </div>
+    {% if live.positions_detail %}
+    <div class="subhead">持仓明细 · 按最新收盘价估值</div>
+    <div class="tablewrap">
+      <table>
+        <thead><tr><th>标的</th><th>数量</th><th>成本</th><th>现价</th><th>市值</th><th>浮动盈亏</th></tr></thead>
+        <tbody>
+          {% for p in live.positions_detail %}
+          <tr>
+            <td><span class="pill sym">{{ p.symbol }}</span></td>
+            <td class="mono">{{ '%.6g'|format(p.qty) }}</td>
+            <td class="mono">{{ p.avg_cost|num(2) }}</td>
+            <td class="mono">{{ p.price|num(2) }}</td>
+            <td class="mono">{{ p.value|num(2) }}</td>
+            <td class="mono {{ 'pos' if (p.pnl or 0) > 0 else ('neg' if (p.pnl or 0) < 0 else '') }}">{{ p.pnl|num(2) }}{% if p.pnl_pct is not none %}（{{ p.pnl_pct|pct(2) }}）{% endif %}</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% endif %}
     {% if live.pending %}
       <div class="issue warn" style="margin-top:8px">
         有待确认订单，last_bar 暂不推进；恢复成交后自动继续。请勿手工重复下单。
@@ -595,7 +642,25 @@
     return bits.join(' ');
   }
 
+  function renderOpenPos() {
+    const eps = (S.data.episodes || []).filter((e) => e.open);
+    if (!eps.length) { el('openpos').innerHTML = ''; return; }
+    const mark = S.data.data_last ? String(S.data.data_last).slice(0, 16) : '';
+    const rows = eps.map((e) => {
+      const px = e.mark_price, ep = e.entry_price;
+      const pct = (px !== null && px !== undefined && ep) ? px / ep - 1 : e.return;
+      const pxText = `${ep === null || ep === undefined ? '—' : ep.toFixed(2)} → ${px === null || px === undefined ? '—' : px.toFixed(2)}`;
+      return `<div class="open-row">
+        <span class="pill sym">${esc(e.symbol)}</span>
+        <span class="tiny muted">${esc((e.entry || '').slice(0, 10))} 入场 · <span class="mono">${pxText}</span></span>
+        <span class="v ${sign(pct)}">浮盈 ${fmtPct(pct)}</span>
+      </div>`;
+    }).join('');
+    el('openpos').innerHTML = `<div class="openbox"><div class="openhead">当前持仓 · 浮盈（估值至 ${esc(mark)}）</div>${rows}</div>`;
+  }
+
   function renderYearly(r) {
+    renderOpenPos();
     const byYear = new Map();
     r.nav.forEach((p) => {
       const y = new Date(p.t).getUTCFullYear();
@@ -646,7 +711,7 @@
       <td class="mono">${e.open ? '<span class="pill cash">持仓中</span>' : esc((e.exit || '').slice(5, 16))}</td>
       <td><span class="pill sym">${esc(e.symbol)}</span></td>
       <td>${e.days ?? '—'}</td>
-      <td class="${sign(e.return)}">${fmtPct(e.return)}</td>
+      <td class="${sign(e.return)}">${e.open ? '浮盈 ' : ''}${fmtPct(e.return)}${e.open && e.mark_time ? `<span class="tiny muted"> · 至 ${esc((e.mark_time || '').slice(0, 10))}</span>` : ''}</td>
     </tr>`).join('');
     return `<div class="ydetail"><table>
       <thead><tr><th>入场</th><th>出场</th><th>标的</th><th>天</th><th>收益</th></tr></thead>
