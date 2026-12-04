@@ -8,6 +8,7 @@ import pandas as pd
 import pytest
 
 from batrader.config import load_config
+from batrader.data.store import COLUMNS, atomic_write_csv
 from batrader.execution.live import LiveEngine
 from batrader.execution.state import PaperState, load_state
 
@@ -166,6 +167,21 @@ class FakeClient:
             else:
                 order["status"] = "closed"
         return {k: v for k, v in order.items() if k != "_ccxt"}
+
+
+def _seed_local(cfg, panel: pd.DataFrame) -> None:
+    for symbol in panel.columns:
+        df = pd.DataFrame(
+            {
+                "candle_begin_time": panel.index,
+                "open": panel[symbol].to_numpy(),
+                "high": panel[symbol].to_numpy(),
+                "low": panel[symbol].to_numpy(),
+                "close": panel[symbol].to_numpy(),
+                "volume": 1.0,
+            }
+        )[COLUMNS]
+        atomic_write_csv(df, cfg.data.klines_path(symbol))
 
 
 def _engine(cfg, client, *, delayed=False, monkeyclock=None):
@@ -402,3 +418,46 @@ def test_kill_switch_blocks_live(tmp_path):
     kill.write_text(json.dumps({"reason": "test"}), encoding="utf-8")
     res = engine.step(panel, now=_now_after(panel))
     assert res.skipped and res.reason.startswith("kill_switch")
+
+
+def test_live_fetch_survives_missing_exchange_clock(tmp_path):
+    """取不到交易所时钟时，丢弃最新一根即可判定收盘，不依赖本机钟（此处本机钟远落后）。"""
+    cfg = _cfg(tmp_path)
+    panel = _panel()
+    panel.index = panel.index + pd.DateOffset(years=3)  # bar 远晚于本机钟
+    client = FakeClient(panel)  # server_time=None → fetch_time 抛错
+    engine = _engine(cfg, client)
+
+    res = engine.step()
+
+    assert res.processed == 1
+    assert engine.load().last_bar == str(panel.index[-2])
+
+
+def test_live_fetch_does_not_stack_drop_last_with_clock_filter(tmp_path):
+    """drop-last 已经丢弃进行中 bar；再叠加时钟过滤会在钟慢时多丢一根。"""
+    cfg = _cfg(tmp_path)
+    panel = _panel()
+    client = FakeClient(panel)
+    client.server_time = panel.index[-1] - pd.Timedelta(hours=1)  # 交易所时钟略落后
+    engine = _engine(cfg, client)
+
+    res = engine.step()
+
+    assert res.processed == 1
+    assert engine.load().last_bar == str(panel.index[-2])
+
+
+def test_live_fetch_keeps_closed_bar_covered_by_local_csv(tmp_path):
+    """API 未返回当前进行中行时，本地已收盘 CSV 可补回被丢掉的最后一根。"""
+    cfg = _cfg(tmp_path)
+    panel = _panel()
+    _seed_local(cfg, panel)
+    client = FakeClient(panel)  # 模拟 API 只返回已收盘 bar
+    client.server_time = panel.index[-1] + pd.Timedelta(hours=5)
+    engine = _engine(cfg, client)
+
+    res = engine.step()
+
+    assert res.processed == 1
+    assert engine.load().last_bar == str(panel.index[-1])

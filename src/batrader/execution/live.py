@@ -79,6 +79,7 @@ class LiveEngine:
         now = now or self._clock()
         if getattr(now, "tzinfo", None) is not None:
             now = now.replace(tzinfo=None)
+        injected = panel is not None
         try:
             panel = panel if panel is not None else self._fetch_panel()
         except ExchangeError as exc:
@@ -87,7 +88,10 @@ class LiveEngine:
 
         if panel is None or panel.empty:
             return StepResult(skipped=True, reason="no_data")
-        panel = self._closed_only(panel.sort_index(), now)
+        panel = panel.sort_index()
+        if injected:
+            # 内部抓取已在 _fetch_panel 丢弃进行中 bar；再叠时钟过滤会在钟慢时多丢一根
+            panel = self._closed_only(panel, now)
         if panel.empty:
             return StepResult(skipped=True, reason="no_closed_bar")
 
@@ -185,7 +189,6 @@ class LiveEngine:
     def reconcile(self) -> dict:
         st = self.load()
         panel = self._fetch_panel()
-        panel = self._closed_only(panel.sort_index(), self._clock())
         if panel.empty:
             raise ExchangeError("无可用行情，无法估值对账")
         prices = self._prices(panel, panel.index[-1])
@@ -212,7 +215,6 @@ class LiveEngine:
 
     def sync(self) -> dict:
         panel = self._fetch_panel()
-        panel = self._closed_only(panel.sort_index(), self._clock())
         if panel.empty:
             raise ExchangeError("无可用行情，无法估值同步")
         prices = self._prices(panel, panel.index[-1])
@@ -413,17 +415,26 @@ class LiveEngine:
         recent = self.exchange.fetch_panel(
             self.cfg.strategy.universe, limit=max(400, self.cfg.strategy.n * 3)
         )
+        # 交易所每次最多只多给一根「进行中」的末行：丢弃它即得最后一根已收盘 bar，
+        # 不依赖任何时钟（钟差只退化为最多晚一根）。
+        dropped = recent.index[-1] if len(recent) else None
+        if dropped is not None:
+            recent = recent.iloc[:-1]
         try:
             local = load_panel(self.cfg)
         except RuntimeError:
-            return recent
+            local = None
         if local is None or local.empty:
-            return recent
-        merged = pd.concat([local, recent])
-        return merged[~merged.index.duplicated(keep="last")].sort_index()
+            merged = recent
+        else:
+            merged = pd.concat([local, recent])
+            merged = merged[~merged.index.duplicated(keep="last")].sort_index()
+        if dropped is not None:
+            self._audit("fetch", "drop_last", bar=str(dropped), remaining=int(len(merged)))
+        return merged
 
     def _clock(self) -> datetime:
-        """收盘判定基准时钟：优先交易所服务器时间，拿不到才退回本机 UTC。"""
+        """用于数据时效（staleness）的时钟；收盘判定已由 drop-last 完成，不依赖它。"""
         if self.exchange is not None:
             try:
                 now = self.exchange.server_now()
@@ -433,6 +444,7 @@ class LiveEngine:
         return _now()
 
     def _closed_only(self, panel: pd.DataFrame, now: datetime) -> pd.DataFrame:
+        """仅供外部注入的 panel（测试/手工回放）使用；内部抓取已由 drop-last 判定收盘。"""
         step = pd.Timedelta(milliseconds=interval_ms(self.cfg.strategy.interval))
         closed = (panel.index + step) <= pd.Timestamp(now)
         return panel[closed]

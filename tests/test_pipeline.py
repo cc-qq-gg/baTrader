@@ -194,6 +194,46 @@ def test_fetch_recent_network_error_keeps_csv(tmp_path):
     assert cfg.data.klines_path("BTCUSDT").read_bytes() == before
 
 
+def test_fetch_recent_drops_last_bar_when_server_time_unavailable(tmp_path):
+    """/time 不可用时不退回本机钟：丢弃最新一根（进行中），其余照常追加。"""
+    cfg = _cfg(tmp_path)
+    _seed(cfg, [("2026-12-02 20:00", 1.0)])
+    client = _Client(
+        [
+            _bar("2026-12-02 20:00", 1.0),
+            _bar("2026-12-03 00:00", 2.0),
+            _bar("2026-12-03 20:00", 3.0),
+            _bar("2026-12-04 00:00", 4.0),  # 进行中
+        ]
+    )
+
+    report = pipeline.fetch_recent(
+        cfg, audit=_audit(tmp_path), client=client, now=datetime(2026, 12, 3, 23, 30)
+    )
+
+    row = report["BTCUSDT"]
+    assert row["ok"] and row["rest_rows"] == 2, "本机钟落后不应漏掉已收盘的 20:00 bar"
+    assert pd.Timestamp(row["last"]) == pd.Timestamp("2026-12-03 20:00")
+    assert row["asof"] is None and row["clock"] == "drop_last"
+    log = next((tmp_path / "logs").glob("audit-*.jsonl")).read_text(encoding="utf-8")
+    assert '"drop_last"' in log
+
+
+def test_fetch_recent_without_clock_costs_one_bar_when_current_row_absent(tmp_path):
+    """API 未返回进行中行时 drop-last 会多丢一根：安全但晚一根，可接受。"""
+    cfg = _cfg(tmp_path)
+    _seed(cfg, [("2026-12-02 20:00", 1.0)])
+    client = _Client([_bar("2026-12-03 00:00", 2.0), _bar("2026-12-03 20:00", 3.0)])
+
+    report = pipeline.fetch_recent(
+        cfg, audit=_audit(tmp_path), client=client, now=datetime(2026, 12, 4, 2, 0)
+    )
+
+    row = report["BTCUSDT"]
+    assert row["ok"] and row["rest_rows"] == 1
+    assert pd.Timestamp(row["last"]) == pd.Timestamp("2026-12-03 00:00")
+
+
 def test_fetch_all_merges_rest_report(tmp_path, monkeypatch):
     cfg = _cfg(tmp_path)
     archive = pd.DataFrame(

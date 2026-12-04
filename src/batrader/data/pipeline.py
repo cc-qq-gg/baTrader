@@ -72,16 +72,19 @@ def fetch_recent(
     report: dict[str, dict] = {}
 
     try:
-        # 交易所时钟是唯一权威：本地时钟快于交易所时，未收盘 bar 会被误判为已收盘
+        # 交易所时钟可用时按 closeTime 精确过滤；不可用时丢弃最新一根（进行中）。
+        # 两种路径都不把未收盘 bar 当收盘，时钟误差最多退化为晚一根。
         server_ms = _server_time_ms(client, base)
+        asof: pd.Timestamp | None
         if server_ms is not None:
             asof = pd.Timestamp(server_ms, unit="ms")
             local_ts = pd.Timestamp(now)
             local_ms = int((local_ts.tz_localize("UTC") if local_ts.tzinfo is None else local_ts).timestamp() * 1000)
             audit.event("fetch", "clock", server_time=str(asof), offset_ms=int(server_ms - local_ms))
         else:
-            asof = pd.Timestamp(now)
-            audit.event("fetch", "clock_fallback", local_time=str(asof))
+            asof = None
+            audit.event("fetch", "drop_last", reason="server_time_unavailable")
+        clock_mode = "server" if asof is not None else "drop_last"
 
         for symbol in universe:
             path = cfg.data.klines_path(symbol)
@@ -98,9 +101,14 @@ def fetch_recent(
                 report[symbol] = {"ok": False, "error": str(exc)}
                 continue
 
-            # closeTime 缺失时用 open+step-1ms 兜底；严格小于服务器时间才算收盘
-            close_ts = new["close_time"].fillna(new["candle_begin_time"] + step - pd.Timedelta(milliseconds=1))
-            new = new[close_ts < asof]
+            if asof is not None:
+                # closeTime 缺失时用 open+step-1ms 兜底；严格小于服务器时间才算收盘
+                close_ts = new["close_time"].fillna(
+                    new["candle_begin_time"] + step - pd.Timedelta(milliseconds=1)
+                )
+                new = new[close_ts < asof]
+            else:
+                new = new.iloc[:-1]
             if not existing.empty:
                 new = new[new["candle_begin_time"] > existing["candle_begin_time"].max()]
             if new.empty:
@@ -108,7 +116,8 @@ def fetch_recent(
                     "ok": True,
                     "rest_rows": 0,
                     "rows": int(len(existing)),
-                    "asof": str(asof),
+                    "asof": str(asof) if asof is not None else None,
+                    "clock": clock_mode,
                     "first": str(existing["candle_begin_time"].min()) if not existing.empty else None,
                     "last": str(existing["candle_begin_time"].max()) if not existing.empty else None,
                 }
@@ -129,10 +138,13 @@ def fetch_recent(
             manifest["fetched_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
             manifest["rest_rows"] = int(len(new))
             manifest["rest_last"] = str(new["candle_begin_time"].max())
-            manifest["rest_asof"] = str(asof)
+            manifest["rest_asof"] = str(asof) if asof is not None else None
             write_json(cfg.data.manifest_path(symbol), manifest)
             audit.event("fetch", "recent", symbol=symbol, rest_rows=int(len(new)), last=manifest["last"])
-            report[symbol] = {"ok": True, "rest_rows": int(len(new)), "asof": str(asof), **manifest}
+            report[symbol] = {
+                "ok": True, "rest_rows": int(len(new)), "asof": str(asof) if asof is not None else None,
+                "clock": clock_mode, **manifest,
+            }
     finally:
         if own_client:
             client.close()

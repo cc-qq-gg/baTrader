@@ -1,4 +1,4 @@
-"""轮询式调度器：step 幂等，轮询天然对齐 4h 收盘，不需要精确 sleep 到边界。"""
+"""轮询式调度器：step 幂等；drop-last 已保证正确性，唤醒只负责缩短边界后的延迟。"""
 
 from __future__ import annotations
 
@@ -6,18 +6,30 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+from ..data.validate import interval_ms
 from ..logging_setup import AuditLog
 from .engine import PaperEngine
+
+BOUNDARY_OFFSET_SECONDS = 20
 
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+def next_wake(now_ts: float, interval_seconds: float, *, poll_seconds: int,
+              offset_seconds: int = BOUNDARY_OFFSET_SECONDS) -> float:
+    """距下次唤醒的秒数：不超过 poll_seconds，且尽量落在收盘边界后 offset 秒。"""
+    phase = now_ts % interval_seconds
+    to_boundary = interval_seconds - phase
+    return float(min(poll_seconds, to_boundary + offset_seconds))
+
+
 def run_loop(engine: PaperEngine, audit: AuditLog, *, poll_seconds: int = 300,
              max_iterations: int | None = None) -> int:
     heartbeat = Path(getattr(engine, "heartbeat_path", Path(engine.cfg.data.state_dir) / "heartbeat.json"))
     heartbeat.parent.mkdir(parents=True, exist_ok=True)
+    interval_seconds = interval_ms(engine.cfg.strategy.interval) / 1000.0
     audit.event("scheduler", "start", poll_seconds=poll_seconds, mode=engine.cfg.execution.mode)
 
     it = 0
@@ -38,7 +50,7 @@ def run_loop(engine: PaperEngine, audit: AuditLog, *, poll_seconds: int = 300,
         )
         if max_iterations is not None and it >= max_iterations:
             break
-        time.sleep(poll_seconds)
+        time.sleep(next_wake(time.time(), interval_seconds, poll_seconds=poll_seconds))
 
     audit.event("scheduler", "stop", iterations=it)
     return it

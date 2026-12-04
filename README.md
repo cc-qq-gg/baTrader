@@ -35,8 +35,8 @@ uv run batrader serve             # http://127.0.0.1:8770/ 本地看板
 - **数据新鲜度**：页面与 `/api/momentum` 均 `Cache-Control: no-store`；页面顶部标注
   最新 K 线时间与回测生成时间，信号按最新已收盘 bar 实时计算（无需重跑回测）。
   Binance Vision 日包次日才发布，`fetch` 默认用公共 REST 补最新已收盘 bar；
-  只接收 `closeTime < 交易所 serverTime` 的 bar（本机时钟偏差不会带进未收盘 bar），
-  对照结果写入清单 `rest_asof`。
+  只接收 `closeTime < 交易所 serverTime` 的 bar；取不到 `/time` 时丢弃 REST 返回的
+  最新一根（必为进行中），不退回本机钟，清单里 `rest_asof` 为 `null`、`clock=drop_last`。
 - **年度收益**：右侧年度条，点年份展开该年交易段（入场/出场/标的/持有/收益）。
 - **保留**：当前信号（动量排行条 + 目标仓位）、纸面账户、实盘账户（待确认订单、
   对账漂移）、数据健康与审计流水。
@@ -52,6 +52,7 @@ uv run batrader serve             # http://127.0.0.1:8770/ 本地看板
 ```bash
 uv run batrader paper --once        # 首次初始化：从最新一根 bar 开始，处理一次
 uv run batrader paper --loop        # 常驻轮询（默认 300s；step 幂等，重复轮询不会重复成交）
+                                    # 唤醒对齐收盘边界后 20s，缩短成交延迟
 uv run batrader paper --replay      # 重置并从第一根 bar 全量回放，用于与回测对拍
 uv run batrader state               # 查看纸面账户 JSON
 uv run batrader kill --reason why   # 停机开关：只拒新交易，不改现有持仓
@@ -97,9 +98,13 @@ uv run batrader live-state            # 查看实盘本地状态 JSON
 - **密钥分离**：`config/secrets.toml` 不入库；缺密钥时非 dry-run 直接报配置错误。
 - **只交易最近一根已收盘 bar**：未收盘 bar 丢弃；停机错过多个 bar 时只处理最新一根
   （`live_skip_bars` 审计），不补历史信号。
-- **收盘判定用交易所时钟**：`/api/v3/time`（ccxt `fetch_time`）的 `serverTime` 是唯一
-  基准，bar 的 `closeTime` 必须严格小于服务器时间才算收盘；本机时钟快几秒也不会把
-  还在更新的整点 bar 当成收盘 bar。时间接口失败才退回本机 UTC，并写 `clock_fallback` 审计。
+- **收盘判定用 drop-last**：交易所一次最多只多返回一根「进行中」的末行，实盘抓取无条件
+  丢弃最新一行，剩下最后一根必为已收盘 bar（`drop_last` 审计）。不依赖任何时钟，钟差/重试
+  延迟只退化为最多晚一根，不会把未收盘 bar 当收盘。合并本地 CSV 时若 API 少返回当前行，
+  本地已收盘 bar 会补回，不丢数据。直连 REST 的 `fetch` 仍优先用 `closeTime < serverTime`
+  精确过滤，`/time` 失败时同样退化为 drop-last。
+- **边界后唤醒**：调度器把下一次唤醒压到收盘边界后 20s（同时不超过 `poll_seconds`），
+  只用于缩短成交延迟；正确性由 drop-last 保证。
 - **幂等下单**：`clientOrderId = bt + sha1(bar|symbol|side)[:24]`；重试/重启先按
   clientOrderId 查回已有订单，不重复下单。
 - **成交确认与部分成交**：市价单轮询至 `closed` 或 `live_order_timeout_seconds`；
