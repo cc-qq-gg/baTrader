@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from datetime import datetime, timezone
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -229,3 +231,167 @@ def test_dashboard_positions_detail_tolerates_missing_cost(tmp_path):
     body = TestClient(create_app(cfg)).get("/").text
     assert "持仓明细" in body
     assert "—" in body, "没有成本价时应显示占位而不是报错"
+
+
+# ---------- 刷新按钮：补最新 bar + 重算回测（子进程，不给交易进程添负载） ----------
+
+def _append_klines(cfg, panel: pd.DataFrame, extra: int = 2) -> pd.DatetimeIndex:
+    """在已有 klines 后面追加几根已收盘 bar，模拟 fetch 之后数据比 result.json 新。"""
+    from batrader.data.store import COLUMNS, atomic_write_csv
+
+    idx = pd.date_range(panel.index[-1] + pd.Timedelta(hours=4), periods=extra, freq="4h")
+    full = panel.reindex(panel.index.append(idx)).ffill()
+    for sym in panel.columns:
+        close = full[sym].astype(float)
+        df = pd.DataFrame({
+            "candle_begin_time": full.index,
+            "open": close.to_numpy(), "high": close.to_numpy(),
+            "low": close.to_numpy(), "close": close.to_numpy(), "volume": 1.0,
+        })[COLUMNS]
+        atomic_write_csv(df, cfg.data.klines_path(sym))
+    return idx
+
+
+def test_refresh_run_recomputes_nav_from_latest_klines(tmp_path, monkeypatch):
+    import json
+
+    from batrader.web import refresh
+
+    cfg = _cfg(tmp_path)
+    panel = _trend_panel()
+    _seed_klines(cfg, panel)
+    run_and_save(cfg, panel)
+    idx = _append_klines(cfg, panel, extra=2)
+
+    monkeypatch.setattr(refresh, "fetch_recent", lambda *a, **k: {"BTCUSDT": {"ok": True}})
+    assert refresh.run(cfg.path) == 0
+
+    result = json.loads((cfg.data.backtest_dir / "result.json").read_text(encoding="utf-8"))
+    assert result["main"]["last"] == str(idx[-1]), "净值应追平到最新已收盘 bar"
+    lock = json.loads(refresh.lock_path(cfg).read_text(encoding="utf-8"))
+    assert lock["status"] == "ok"
+    assert lock["finished_at"]
+
+
+def test_refresh_run_keeps_result_when_fetch_fails(tmp_path, monkeypatch):
+    import json
+
+    from batrader.web import refresh
+
+    cfg = _cfg(tmp_path)
+    panel = _trend_panel()
+    _seed_klines(cfg, panel)
+    run_and_save(cfg, panel)
+    idx = _append_klines(cfg, panel, extra=1)
+
+    def boom(*a, **k):
+        raise RuntimeError("network down")
+
+    monkeypatch.setattr(refresh, "fetch_recent", boom)
+    assert refresh.run(cfg.path) == 0, "补数失败也要用现有数据重算"
+
+    result = json.loads((cfg.data.backtest_dir / "result.json").read_text(encoding="utf-8"))
+    assert result["main"]["last"] == str(idx[-1])
+    lock = json.loads(refresh.lock_path(cfg).read_text(encoding="utf-8"))
+    assert lock["status"] == "ok" and "补数失败" in lock["fetch_error"]
+
+
+def test_refresh_start_spawns_one_child_only(tmp_path, monkeypatch):
+    from batrader.web import refresh
+
+    cfg = _cfg(tmp_path)
+    calls: list[list[str]] = []
+
+    class FakeProc:
+        pid = 424242
+
+        def __init__(self, cmd, **kwargs):
+            calls.append(list(cmd))
+
+    monkeypatch.setattr(refresh.subprocess, "Popen", FakeProc)
+    monkeypatch.setattr(refresh, "_pid_alive", lambda pid: True)
+
+    out = refresh.start(cfg)
+    assert out["ok"] is True and out["pid"] == 424242
+    assert calls[0][:3] == [refresh.sys.executable, "-m", "batrader.web.refresh"]
+    assert str(cfg.path) in calls[0]
+
+    again = refresh.start(cfg)
+    assert again == {"ok": False, "reason": "already_running", "pid": 424242}
+    assert len(calls) == 1, "重复点击不能堆第二个重算进程"
+
+
+def test_refresh_status_reclaims_dead_or_stale_lock(tmp_path, monkeypatch):
+    from batrader.web import refresh
+
+    cfg = _cfg(tmp_path)
+    refresh._write_lock(cfg, status="running", pid=999999, started_at=refresh._now())
+    monkeypatch.setattr(refresh.os, "kill", lambda pid, sig: (_ for _ in ()).throw(ProcessLookupError()))
+    assert refresh.status(cfg)["running"] is False
+
+    calls: list[list[str]] = []
+
+    class FakeProc:
+        pid = 515151
+
+        def __init__(self, cmd, **kwargs):
+            calls.append(list(cmd))
+
+    monkeypatch.setattr(refresh.subprocess, "Popen", FakeProc)
+    assert refresh.start(cfg)["ok"] is True, "子进程已死的锁应被回收"
+
+    old = datetime.now(timezone.utc).timestamp() - refresh.STALE_SECONDS - 10
+    refresh._write_lock(cfg, status="running", pid=515151,
+                        started_at=datetime.fromtimestamp(old, timezone.utc).isoformat(timespec="seconds"))
+    monkeypatch.setattr(refresh, "_pid_alive", lambda pid: True)
+    assert refresh.status(cfg)["running"] is False, "超过 STALE_SECONDS 视为卡死"
+
+
+def test_api_momentum_reports_nav_lag(tmp_path):
+    cfg = _cfg(tmp_path)
+    panel = _trend_panel()
+    _seed_klines(cfg, panel)
+    run_and_save(cfg, panel)
+
+    data = TestClient(create_app(cfg)).get("/api/momentum").json()
+    assert data["meta"]["nav_lag_bars"] == 0
+
+    idx = _append_klines(cfg, panel, extra=2)
+    data = TestClient(create_app(cfg)).get("/api/momentum").json()
+    assert data["data_last"] == str(idx[-1])
+    assert data["meta"]["nav_lag_bars"] == 2, "净值落后于数据的 bar 数要能被前端看到"
+
+
+def test_dashboard_badge_warns_about_nav_lag(tmp_path):
+    cfg = _cfg(tmp_path)
+    panel = _trend_panel()
+    _seed_klines(cfg, panel)
+    run_and_save(cfg, panel)
+    body = TestClient(create_app(cfg)).get("/").text
+    assert "净值落后" not in body
+
+    _append_klines(cfg, panel, extra=2)
+    body = TestClient(create_app(cfg)).get("/").text
+    assert "净值落后 2 根 bar" in body
+
+
+def test_refresh_api_endpoints(tmp_path, monkeypatch):
+    from batrader.web import refresh
+
+    cfg = _cfg(tmp_path)
+
+    class FakeProc:
+        pid = 707070
+
+        def __init__(self, cmd, **kwargs):
+            pass
+
+    monkeypatch.setattr(refresh.subprocess, "Popen", FakeProc)
+    client = TestClient(create_app(cfg))
+
+    started = client.post("/api/refresh")
+    assert started.status_code == 200
+    assert started.json()["ok"] is True and started.json()["pid"] == 707070
+
+    st = client.get("/api/refresh").json()
+    assert st["status"] == "running" and st["pid"] == 707070

@@ -20,7 +20,8 @@ uv run batrader serve             # http://127.0.0.1:8770/ 本地看板
 
 ## 本地看板
 
-`uv run batrader serve`（默认 `http://127.0.0.1:8770/`）是只读看板，布局参考 quantauto 动量页：
+`uv run batrader serve`（默认 `http://127.0.0.1:8770/`）是本地看板；除 `/api/refresh`
+外全部只读，布局参考 quantauto 动量页：
 
 - **区间切换**：`1 年 / 3 年 / 5 年 / 全部`，按钮内直接显示该区间收益；切换后指标卡、
   净值图、年度收益同步重算。全部区间使用 bar 级回测指标，子区间用采样净值重算。
@@ -37,13 +38,24 @@ uv run batrader serve             # http://127.0.0.1:8770/ 本地看板
   Binance Vision 日包次日才发布，`fetch` 默认用公共 REST 补最新已收盘 bar；
   只接收 `closeTime < 交易所 serverTime` 的 bar；取不到 `/time` 时丢弃 REST 返回的
   最新一根（必为进行中），不退回本机钟，清单里 `rest_asof` 为 `null`、`clock=drop_last`。
+- **刷新按钮 = 补数 + 重算回测**：净值曲线读的是 `data/backtest/result.json`，只有
+  `batrader backtest` 会写它，所以光刷新页面曲线不会往前走。现在页面顶部会显示
+  `净值落后 N 根 bar`（`meta.nav_lag_bars` = 本地最后一根 K 线 − 净值最后一根），
+  点「刷新」触发 `POST /api/refresh`：`batrader/web/refresh.py` 起一个**独立子进程**
+  跑 `fetch_recent` + `run_and_save`，前端每 900ms 轮询 `GET /api/refresh`，完成后 reload。
+  重算不放进 serve 进程，是为了不吃 GIL / 事件循环，不去碰 `paper/live --loop` 那条交易路径；
+  `data/state/refresh.json` 做锁（pid 已死或超过 900s 视为卡死可重开），重复点击只会等不会堆进程；
+  所有落盘走 tmp + `os.replace`，交易进程永远读不到半截文件；补数失败也照样用现有数据重算，
+  旧 `result.json` 不会被坏数据覆盖，结果记进审计 `signal/refresh_done`。
 - **年度收益**：右侧年度条，点年份展开该年交易段（入场/出场/标的/持有/收益）。
 - **保留**：当前信号（动量排行条 + 目标仓位）、纸面账户、实盘账户（待确认订单、
   对账漂移）、数据健康与审计流水。
 
 数据接口：`GET /api/momentum` 返回 `meta / spans / nav / nav_stress / assets / episodes / signal / data_last`，
 时间戳统一为 UTC 毫秒，前端按区间切片。`signal` 按最新收盘 bar 实时计算，`data_last`
-是本地 K 线最后一根的时间。图表库为 vendor 静态文件，`/static/vendor/...`。
+是本地 K 线最后一根的时间，`meta.nav_lag_bars` 是净值快照的落后根数。
+`POST /api/refresh` 起子进程补数并重算，`GET /api/refresh` 返回锁状态（`running / status / last / bars`）。
+图表库为 vendor 静态文件，`/static/vendor/...`。
 
 非 debug 模式改模板需重启 `serve` 才生效。
 

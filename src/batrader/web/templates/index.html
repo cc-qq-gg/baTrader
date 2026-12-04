@@ -206,6 +206,7 @@
       {% if cfg.execution.testnet %}<span class="badge">testnet</span>{% endif %}
       {% if has_result %}
         <span class="badge on">回测 {{ (result.generated_at or '')[:16]|replace('T', ' ') }}</span>
+        {% if nav_lag %}<span class="badge warn" title="本地 K 线比回测净值新 {{ nav_lag }} 根 bar，点「刷新」补数并重算">净值落后 {{ nav_lag }} 根 bar</span>{% endif %}
       {% else %}
         <span class="badge warn">尚无回测结果</span>
       {% endif %}
@@ -874,10 +875,24 @@
     wrapper.insertAdjacentHTML('beforeend', yearDetail(Number(button.dataset.year)));
   });
 
-  el('refresh').addEventListener('click', () => {
+  el('refresh').addEventListener('click', async () => {
     const btn = el('refresh');
     btn.disabled = true;
-    btn.textContent = '刷新中…';
+    btn.textContent = '补数并重算中…';
+    const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+    const deadline = Date.now() + 45000;
+    try {
+      await fetch('/api/refresh', { method: 'POST', cache: 'no-store' });
+      for (;;) {
+        await sleep(900);
+        const st = await (await fetch('/api/refresh', { cache: 'no-store' })).json();
+        if (!st.running || Date.now() > deadline) break;
+      }
+    } catch (err) {
+      btn.disabled = false;
+      btn.textContent = '刷新失败';
+      return;
+    }
     location.reload();
   });
 

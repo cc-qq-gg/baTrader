@@ -11,13 +11,16 @@ from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
+from jinja2 import Undefined
 
 from ..config import AppConfig, load_config
 from ..data.pipeline import data_status, load_panel
 from ..data.store import read_json
+from ..data.validate import interval_ms
 from ..execution.state import load_state
 from ..logging_setup import tail_audit
 from ..strategy.momentum import compute_momentum, compute_weights, momentum_snapshot
+from . import refresh
 
 TEMPLATE_DIR = Path(__file__).parent / "templates"
 STATIC_DIR = Path(__file__).parent / "static"
@@ -25,7 +28,7 @@ STATIC_DIR = Path(__file__).parent / "static"
 
 def _fmt_pct(v, digits: int = 1) -> str:
     try:
-        if v is None:
+        if v is None or isinstance(v, Undefined):
             return "—"
         return f"{float(v) * 100:.{digits}f}%"
     except (TypeError, ValueError):
@@ -34,7 +37,7 @@ def _fmt_pct(v, digits: int = 1) -> str:
 
 def _fmt_num(v, digits: int = 2) -> str:
     try:
-        if v is None:
+        if v is None or isinstance(v, Undefined):
             return "—"
         return f"{float(v):,.{digits}f}"
     except (TypeError, ValueError):
@@ -43,7 +46,7 @@ def _fmt_num(v, digits: int = 2) -> str:
 
 def _fmt_mult(v) -> str:
     try:
-        if v is None:
+        if v is None or isinstance(v, Undefined):
             return "—"
         return f"{float(v):,.1f}×"
     except (TypeError, ValueError):
@@ -173,6 +176,17 @@ def _panel_price(panel: pd.DataFrame | None, symbol: str | None,
     return round(float(value), 10) if pd.notna(value) else None
 
 
+def nav_lag_bars(cfg: AppConfig, result: dict, panel: pd.DataFrame | None) -> int:
+    """净值快照落后于本地 K 线多少根 bar：>0 说明 result.json 需要重算。"""
+    if panel is None or panel.empty:
+        return 0
+    last = (result.get("main") or {}).get("last")
+    if not last:
+        return 0
+    step = pd.Timedelta(milliseconds=interval_ms(cfg.strategy.interval))
+    return max(int(round((panel.index[-1] - pd.Timestamp(last)) / step)), 0)
+
+
 def build_momentum_payload(cfg: AppConfig, result: dict, panel: pd.DataFrame | None = None) -> dict:
     if panel is None:
         panel = load_panel_or_none(cfg)
@@ -236,6 +250,7 @@ def build_momentum_payload(cfg: AppConfig, result: dict, panel: pd.DataFrame | N
             "calmar": main.get("calmar"),
             "wealth": main.get("wealth"),
             "wealth_stress": stress.get("wealth"),
+            "nav_lag_bars": nav_lag_bars(cfg, result, panel),
         },
         "spans": [
             {**_span(nav10, y), "total_stress": _span(nav20, y)["total"]}
@@ -279,6 +294,14 @@ def create_app(cfg: AppConfig | None = None) -> FastAPI:
     @app.get("/api/audit")
     def api_audit(limit: int = 100):
         return {"events": tail_audit(cfg.logging.dir, limit=limit)}
+
+    @app.post("/api/refresh")
+    def api_refresh_start():
+        return JSONResponse(refresh.start(cfg), headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/refresh")
+    def api_refresh_status():
+        return JSONResponse(refresh.status(cfg), headers={"Cache-Control": "no-store"})
 
     @app.get("/", response_class=HTMLResponse)
     def index(request: Request):
@@ -367,6 +390,7 @@ def create_app(cfg: AppConfig | None = None) -> FastAPI:
                 "kill": kill,
                 "heartbeat": heartbeat,
                 "data_last": str(panel.index[-1]) if panel is not None and not panel.empty else None,
+                "nav_lag": nav_lag_bars(cfg, result, panel),
                 "now": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
             },
             headers={"Cache-Control": "no-store"},
