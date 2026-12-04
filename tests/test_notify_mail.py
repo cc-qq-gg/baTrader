@@ -95,7 +95,6 @@ def env(tmp_path, monkeypatch):
     log, sleeps = [], []
     monkeypatch.setattr(mail, "log_path", lambda _cfg: tmp_path / "mail.log")
     monkeypatch.setattr(mail.time, "sleep", sleeps.append)
-    mail.reset_rate_limit()
 
     def install(*outcomes):
         monkeypatch.setattr(mail.smtplib, "SMTP_SSL", FakeSMTP(outcomes, log))

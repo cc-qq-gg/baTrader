@@ -8,6 +8,8 @@
 
 from __future__ import annotations
 
+import json
+import os
 import smtplib
 import time
 from dataclasses import dataclass
@@ -23,12 +25,6 @@ SMTP_TIMEOUT = 15.0          # 163 的 SSL 建连偶尔要 8s，系统默认无�
 SMTP_ATTEMPTS = 3            # 信号一天就那么几次，抖一下就丢掉一整段
 SMTP_BACKOFF = (2.0, 4.0)    # 够短，不把发信拖出调仓窗口
 RATE_LIMIT_SECONDS = 1800.0  # 同一主题半小时内只发一次
-
-_send_cache: dict[str, dict[str, float]] = {"last_by_subject": {}}
-
-
-def reset_rate_limit() -> None:
-    _send_cache["last_by_subject"].clear()
 
 
 @dataclass(frozen=True)
@@ -78,6 +74,29 @@ def write_log(cfg: AppConfig, status: str, subject: str = "", error: str = "") -
         fh.write(line + "\n")
 
 
+def _recent_path(cfg: AppConfig) -> Path:
+    return log_path(cfg).with_name("mail_recent.json")
+
+
+def _load_recent(cfg: AppConfig) -> dict:
+    try:
+        data = json.loads(_recent_path(cfg).read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _mark_sent(cfg: AppConfig, subject: str, now: float) -> None:
+    """限流状态必须落盘：排空进程每次都是新解释器，内存缓存等于没有。"""
+    recent = {k: v for k, v in _load_recent(cfg).items() if now - float(v) < RATE_LIMIT_SECONDS}
+    recent[subject] = now
+    path = _recent_path(cfg)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(recent, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, path)
+
+
 def _build(mc: MailConfig, subject: str, content: str, html_content: str | None):
     """带 HTML 时发 multipart/alternative：客户端优先渲染 HTML，纯文本兜底
     （手机邮箱是比例字体，纯文本的空格对齐会塌）。
@@ -113,7 +132,7 @@ def send(cfg: AppConfig, subject: str, content: str = "", html_content: str | No
         return False
 
     now = time.time()
-    if now - _send_cache["last_by_subject"].get(subject, 0.0) < RATE_LIMIT_SECONDS:
+    if now - float(_load_recent(cfg).get(subject, 0.0)) < RATE_LIMIT_SECONDS:
         write_log(cfg, "skipped_rate_limit", subject)
         return False
 
@@ -127,7 +146,7 @@ def send(cfg: AppConfig, subject: str, content: str = "", html_content: str | No
             if attempt + 1 < SMTP_ATTEMPTS:
                 time.sleep(SMTP_BACKOFF[min(attempt, len(SMTP_BACKOFF) - 1)])
             continue
-        _send_cache["last_by_subject"][subject] = now
+        _mark_sent(cfg, subject, now)
         write_log(cfg, "sent", subject)
         return True
 

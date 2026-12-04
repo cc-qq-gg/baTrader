@@ -28,7 +28,8 @@ DRAIN_LIMIT = 20                  # 一次最多发这么多封，剩下的等�
 
 
 def outbox_dir(cfg: AppConfig) -> Path:
-    return Path(cfg.data.root) / "outbox"
+    """队列跟其余运行时状态同目录（data/state），天然落在 .gitignore 的 /data/ 里。"""
+    return Path(cfg.data.state_dir) / "outbox"
 
 
 def stage_dir(cfg: AppConfig, stage: str) -> Path:
@@ -46,6 +47,7 @@ def _slug(text: str, limit: int = 24) -> str:
 
 
 def _atomic_write(path: Path, record: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + ".tmp")
     tmp.write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
     os.replace(tmp, path)

@@ -8,6 +8,7 @@ from pathlib import Path
 
 from ..data.validate import interval_ms
 from ..logging_setup import AuditLog
+from ..notify import hooks
 from .engine import PaperEngine
 
 BOUNDARY_OFFSET_SECONDS = 20
@@ -36,6 +37,7 @@ def run_loop(engine: PaperEngine, audit: AuditLog, *, poll_seconds: int = 300,
     while max_iterations is None or it < max_iterations:
         it += 1
         started = time.time()
+        res = None
         try:
             res = engine.step()
             status = "error" if res.reason and res.reason.startswith(
@@ -45,6 +47,16 @@ def run_loop(engine: PaperEngine, audit: AuditLog, *, poll_seconds: int = 300,
         except Exception as exc:  # 调度器不能因单次异常退出
             status = "exception"
             audit.error("scheduler", f"tick 异常: {exc!r}")
+            detail = f"tick 异常: {exc!r}"
+        else:
+            detail = res.reason or ""
+        if status != "ok":
+            # 沉默会被读成「没有信号」：tick 判为异常就要主动报，冷却在 hooks 里按原因去重
+            hooks.alert(
+                engine.cfg, mode=getattr(engine, "notify_mode", engine.cfg.execution.mode),
+                reason=(detail.split(":", 1)[0] if detail else "scheduler_exception"),
+                detail=detail,
+            )
         heartbeat.write_text(
             f'{{"ts": "{_now()}", "iteration": {it}, "status": "{status}"}}', encoding="utf-8"
         )

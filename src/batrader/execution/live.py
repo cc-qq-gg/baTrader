@@ -12,6 +12,7 @@ from ..config import AppConfig
 from ..data.pipeline import load_panel
 from ..data.validate import interval_ms
 from ..logging_setup import AuditLog, utc_now_iso
+from ..notify import hooks
 from ..strategy.momentum import compute_momentum, compute_weights
 from .broker import PaperBroker
 from .engine import StepResult, _append_equity, _bar_snapshot, _now, _push_equity, _slippage_bps
@@ -41,6 +42,9 @@ class LiveEngine:
         self.heartbeat_path = Path(cfg.data.state_dir) / f"heartbeat-live{suffix}.json"
         self.kill_path = Path(cfg.data.state_dir) / "KILL"
         self.quote = cfg.execution.quote_currency
+        # 邮件前缀：跑 live 命令时即使配置仍写 paper，告警也必须标实盘，否则会被读成纸面账户
+        self.notify_mode = "纸面演练" if dry_run else "live"
+        self.notify_enabled = True
         self._broker = PaperBroker(
             cfg.execution.paper_capital,
             cfg.execution.paper_fee_bps,
@@ -75,6 +79,7 @@ class LiveEngine:
         killed, reason = self.is_killed()
         if killed:
             self._audit("execution", "skip", reason="kill_switch", detail=reason)
+            self._alert("kill_switch", reason or "kill")
             return StepResult(skipped=True, reason=f"kill_switch:{reason}")
 
         now = now or self._clock()
@@ -85,15 +90,18 @@ class LiveEngine:
             panel = panel if panel is not None else self._fetch_panel()
         except ExchangeError as exc:
             self._audit("exchange", "panel_error", error=str(exc))
+            self._alert("exchange_panel_error", str(exc))
             return StepResult(skipped=True, reason="exchange_panel_error")
 
         if panel is None or panel.empty:
+            self._alert("no_data", "交易所行情与本地面板合并后仍为空，无法生成信号")
             return StepResult(skipped=True, reason="no_data")
         panel = panel.sort_index()
         if injected:
             # 内部抓取已在 _fetch_panel 丢弃进行中 bar；再叠时钟过滤会在钟慢时多丢一根
             panel = self._closed_only(panel, now)
         if panel.empty:
+            self._alert("no_closed_bar", f"截至 {now:%Y-%m-%d %H:%M} 没有已收盘的 bar，本次不调仓")
             return StepResult(skipped=True, reason="no_closed_bar")
 
         last_bar = panel.index[-1]
@@ -102,6 +110,11 @@ class LiveEngine:
         if check_staleness and age_h > self.cfg.execution.live_max_staleness_hours:
             self._audit("execution", "skip", reason="stale_live_data", last_bar=str(last_bar),
                         age_hours=round(age_h, 2))
+            self._alert(
+                "stale_live_data",
+                f"末根已收盘 bar {last_bar}，距今 {age_h:.1f}h，"
+                f"超过阈值 {self.cfg.execution.live_max_staleness_hours}h，本次不调仓",
+            )
             return StepResult(skipped=True, reason=f"stale_live_data:{age_h:.1f}h")
 
         st = self.load()
@@ -113,15 +126,25 @@ class LiveEngine:
                 if not self.dry_run:
                     drift = self._check_drift(st, prices, allow=bool(st.pending_orders))
                     if drift["blocked"]:
+                        self._alert(
+                            "reconcile_drift",
+                            f"本地与交易所权益漂移 {drift['pct']:.2f}%，超过容差 "
+                            f"{self.cfg.execution.live_reconcile_tolerance_pct}%：已停止调仓，"
+                            f"核对后可用 live --sync 采纳交易所余额",
+                        )
                         return StepResult(skipped=True, reason=f"reconcile_drift:{drift['pct']:.2f}%",
                                           equity=drift["exchange_equity"])
                     if not self._resolve_pending(st):
+                        cids = [p["client_order_id"] for p in st.pending_orders]
+                        self._alert("pending_order",
+                                    f"{len(cids)} 笔订单仍未确认 {cids}，本轮不下新单")
                         return StepResult(skipped=True, reason="pending_order",
                                           equity=self._local_equity(st, prices))
                     self._sync_balances(st, prices)
                     self.save(st)
         except ExchangeError as exc:
             self._audit("exchange", "account_error", error=str(exc))
+            self._alert("exchange_account_error", str(exc))
             return StepResult(skipped=True, reason="exchange_account_error")
 
         momentum = compute_momentum(panel, self.cfg.strategy.n)
@@ -155,6 +178,14 @@ class LiveEngine:
                     momentum={s: round(float(momentum.at[bar, s]), 6) for s in target
                               if pd.notna(momentum.at[bar, s])},
                 )
+                if self.notify_enabled:
+                    hooks.signal_change(
+                        self.cfg, mode=self.notify_mode, bar=bar,
+                        previous=sorted(st.last_target), target=target_set,
+                        momentum={s: float(momentum.at[bar, s]) for s in target
+                                  if pd.notna(momentum.at[bar, s])},
+                        prices=bar_prices, equity=self._local_equity(st, bar_prices),
+                    )
 
             if self.dry_run:
                 fills = self._dry_run_rebalance(st, target, bar_prices, bar)
@@ -163,12 +194,16 @@ class LiveEngine:
                 try:
                     if not self._execute_target(st, target, bar_prices, bar):
                         self.save(st)
+                        cids = [p["client_order_id"] for p in st.pending_orders]
+                        self._alert("pending_order",
+                                    f"{len(cids)} 笔订单仍未确认 {cids}，本轮不下新单")
                         return StepResult(processed=result.processed, fills=result.fills, skipped=True,
                                           reason="pending_order", equity=self._local_equity(st, bar_prices))
                     self._sync_balances(st, bar_prices)
                 except ExchangeError as exc:
                     self._audit("exchange", "execution_error", bar=str(bar), error=str(exc))
                     self.save(st)
+                    self._alert("exchange_error", f"bar {bar} 下单阶段异常：{exc}")
                     return StepResult(processed=result.processed, fills=result.fills, skipped=True,
                                       reason="exchange_error", equity=self._local_equity(st, bar_prices))
 
@@ -188,6 +223,7 @@ class LiveEngine:
                 self._reconcile_state(st, prices)
             except ExchangeError as exc:
                 self._audit("exchange", "reconcile_error", error=str(exc))
+                self._alert("reconcile_error", str(exc))
         return result
 
     # ---------- account ----------
@@ -326,6 +362,9 @@ class LiveEngine:
                 "signal_close": price, "target_after": target,
             })
             self._audit("order", "unknown", symbol=symbol, side=side, cid=cid, error=str(exc))
+            self._alert("order_unknown",
+                        f"{symbol} {side} {qty} 下单结果未知（cid {cid}）：{exc}\n"
+                        f"已记入待确认，下一轮按 clientOrderId 查回")
             return None
         self._record_order(st, res, equity, bar, signal_price=price, target=target)
         return res
@@ -351,11 +390,20 @@ class LiveEngine:
             st.trades += 1
             st.fees_paid += res.fee_quote
             self._audit("order", "fill", **rec)
+            if self.notify_enabled:
+                hooks.fills(self.cfg, mode=self.notify_mode, bar=bar, fills=[{
+                    "symbol": res.symbol, "side": res.side, "qty": res.filled_qty,
+                    "price": res.avg_price, "fee": res.fee_quote, "slippage_bps": slip,
+                }])
         if res.done:
             st.pending_orders = [p for p in st.pending_orders if p["client_order_id"] != res.client_order_id]
         elif res.failed:
             st.pending_orders = [p for p in st.pending_orders if p["client_order_id"] != res.client_order_id]
             self._audit("order", "rejected", **rec)
+            # 单子被拒意味着仓位没按信号调整，属于必须立刻知道的故障
+            self._alert("order_rejected",
+                        f"{res.symbol} {res.side} 请求 {res.requested_qty} 被拒："
+                        f"状态 {res.status}，目标 {sorted(target)}")
         else:
             if not any(p["client_order_id"] == res.client_order_id for p in st.pending_orders):
                 st.pending_orders.append({
@@ -399,6 +447,12 @@ class LiveEngine:
                     **res.to_dict(),
                 })
                 self._audit("order", "recovered_fill", **res.to_dict())
+                if self.notify_enabled:
+                    hooks.fills(self.cfg, mode=self.notify_mode, bar=p.get("bar"), fills=[{
+                        "symbol": res.symbol, "side": res.side, "qty": new_filled,
+                        "price": res.avg_price, "fee": new_fee,
+                        "slippage_bps": _slippage_bps(res.side, res.avg_price, signal_close),
+                    }])
             if res.failed:
                 self._audit("order", "rejected", **res.to_dict())
             elif res.done:
@@ -444,6 +498,9 @@ class LiveEngine:
             out.append(rec)
         st.cash = self._broker.cash
         st.positions = dict(self._broker.positions)
+        if out and self.notify_enabled:
+            hooks.fills(self.cfg, mode=self.notify_mode, bar=bar, fills=out,
+                        equity_before=equity_before, equity_after=equity)
         return out
 
     # ---------- helpers ----------
@@ -562,6 +619,11 @@ class LiveEngine:
             pending=len(st.pending_orders),
             last_bar=st.last_bar,
         )
+
+    def _alert(self, reason: str, detail: str = "") -> None:
+        """风险类事件统一走冷却发信：实盘每 300s 醒一次，不去重的话同一故障会刷爆邮箱。"""
+        if self.notify_enabled:
+            hooks.alert(self.cfg, mode=self.notify_mode, reason=reason, detail=detail)
 
     def _audit(self, stage: str, event: str, **payload) -> None:
         if self.audit:

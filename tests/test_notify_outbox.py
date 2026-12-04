@@ -50,13 +50,11 @@ def _cfg(tmp_path):
     (tmp_path / "config").mkdir()
     p = tmp_path / "config" / "strategy.toml"
     p.write_text(TOML, encoding="utf-8")
-    cfg = load_config(p)
-    (cfg.data.root / "outbox").mkdir(parents=True, exist_ok=True)
-    return cfg
+    return load_config(p)
 
 
 def _files(cfg, stage):
-    return sorted((cfg.data.root / "outbox" / stage).glob("*.json"))
+    return sorted(outbox.stage_dir(cfg, stage).glob("*.json"))
 
 
 def _read(path):

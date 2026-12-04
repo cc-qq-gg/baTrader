@@ -14,6 +14,7 @@ from ..config import AppConfig
 from ..data.pipeline import load_panel
 from ..data.validate import interval_ms
 from ..logging_setup import AuditLog, utc_now_iso
+from ..notify import hooks
 from ..strategy.momentum import compute_momentum, compute_weights
 from .broker import Fill, PaperBroker
 from .state import PaperState, append_journal, load_state, save_state
@@ -54,6 +55,8 @@ class PaperEngine:
         self.fee_bps = cfg.execution.paper_fee_bps if fee_bps is None else fee_bps
         self.slippage_bps = cfg.execution.paper_slippage_bps if slippage_bps is None else slippage_bps
         self._durable = True
+        # 全量回放时关掉：那是上万根历史 bar，一封都不该发
+        self.notify_enabled = True
 
     # ---------- state ----------
 
@@ -87,6 +90,8 @@ class PaperEngine:
         killed, reason = self.is_killed()
         if killed:
             self._audit("execution", "skip", reason="kill_switch", detail=reason)
+            if self.notify_enabled:
+                hooks.alert(self.cfg, mode=self.cfg.execution.mode, reason="kill_switch", detail=reason or "kill")
             return StepResult(skipped=True, reason=f"kill_switch:{reason}")
 
         now = now or _now()
@@ -95,6 +100,9 @@ class PaperEngine:
 
         panel = panel if panel is not None else load_panel(self.cfg)
         if panel.empty:
+            if self.notify_enabled:
+                hooks.alert(self.cfg, mode=self.cfg.execution.mode, reason="no_data",
+                            detail="本地 K 线面板为空，无法生成信号")
             return StepResult(skipped=True, reason="no_data")
         panel = panel.sort_index()
 
@@ -105,6 +113,12 @@ class PaperEngine:
             age_h = (now - close_at).total_seconds() / 3600
             if age_h > self.cfg.data.max_staleness_hours:
                 self._audit("execution", "skip", reason="stale_data", last_bar=str(last_bar), age_hours=round(age_h, 2))
+                if self.notify_enabled:
+                    hooks.alert(
+                        self.cfg, mode=self.cfg.execution.mode, reason="stale_data",
+                        detail=f"末根已收盘 bar {last_bar}，距今 {age_h:.1f}h，"
+                               f"超过阈值 {self.cfg.data.max_staleness_hours}h，本次不调仓",
+                    )
                 return StepResult(skipped=True, reason=f"stale_data:{age_h:.1f}h")
 
         st = self.load()
@@ -161,13 +175,27 @@ class PaperEngine:
                 )
 
             equity_before = broker.equity(prices)
+            if changed and self.notify_enabled:
+                hooks.signal_change(
+                    self.cfg, mode=self.cfg.execution.mode, bar=bar,
+                    previous=sorted(st.last_target), target=target_set,
+                    momentum={s: float(momentum.at[bar, s]) for s in target if pd.notna(momentum.at[bar, s])},
+                    prices=prices, equity=equity_before,
+                )
             if target_set or st.positions:
                 fills = broker.rebalance(target, prices)
+                equity_after = broker.equity(prices)
                 self._apply_fills(
-                    st, fills, bar, broker.equity(prices),
+                    st, fills, bar, equity_after,
                     prices=prices, target=target_set, equity_before=equity_before,
                 )
                 result.fills.extend(f.to_dict() for f in fills)
+                if fills and self.notify_enabled:
+                    hooks.fills(
+                        self.cfg, mode=self.cfg.execution.mode, bar=bar,
+                        fills=result.fills[-len(fills):],
+                        equity_before=equity_before, equity_after=equity_after,
+                    )
 
             st.last_bar = str(bar)
             st.last_target = target_set
@@ -192,10 +220,12 @@ class PaperEngine:
         self.save(st)
         # 全量回放会写上万行日志/权益流水，逐行 fsync 过慢；仍逐行 flush，进程内可读
         self._durable = False
+        self.notify_enabled = False
         try:
             return self.step(panel, now=now, bootstrap="first", check_staleness=False, limit_pending=False)
         finally:
             self._durable = True
+            self.notify_enabled = True
 
     # ---------- helpers ----------
 
