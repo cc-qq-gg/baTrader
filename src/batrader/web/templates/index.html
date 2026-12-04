@@ -664,6 +664,8 @@
       crosshair: { mode: LWC.CrosshairMode.Normal },
       localization: { locale: 'zh-CN' },
     });
+    // 主 pane 声明保留：切区间时先删光主图系列，否则 LWC 会把空 pane 删掉、索引错位把回撤图挤没
+    S.chart.panes()[0].setPreserveEmptyPane(true);
     // 主图对数轴；第二个 pane 固定 100px 给回撤，必须线性轴（回撤是负值）
     S.chart.panes()[0].priceScale('right').applyOptions({ mode: LWC.PriceScaleMode.Logarithmic });
     const pane1 = S.chart.addPane(true);
