@@ -1,4 +1,4 @@
-"""实盘路径的发信接线：信号 / 成交 / 风险三类都要落到队列，且发信故障绝不能挡住下单。
+"""实盘路径的发信接线：有成交只发一封成交信，风险类发简版告警，且发信故障绝不能挡住下单。
 
 这里刻意不与 test_live.py 共用交易所替身：本文件只关心「有没有信、写的是什么」，
 用一个最小 FakeExchange 直接返回 OrderResult，避免把 ccxt 取整、轮询时序拖进来。
@@ -160,7 +160,7 @@ def _kinds(cfg) -> list[str]:
 
 # ---------- 信号与成交 ----------
 
-def test_live_step_queues_signal_and_trade(tmp_path):
+def test_live_step_queues_one_rich_trade_mail(tmp_path):
     cfg = _cfg(tmp_path)
     panel = _panel()
     engine = LiveEngine(cfg, FakeExchange(panel))
@@ -169,11 +169,12 @@ def test_live_step_queues_signal_and_trade(tmp_path):
 
     assert res.processed == 1
     records = _queued(cfg)
-    assert "signal" in [r["kind"] for r in records] and "trade" in [r["kind"] for r in records]
-    signal = next(r for r in records if r["kind"] == "signal")
-    assert "实盘" in signal["subject"] and "空仓 → BTCUSDT" in signal["body"]
-    trade = next(r for r in records if r["kind"] == "trade")
-    assert "BTCUSDT buy" in trade["body"] and "手续费合计" in trade["body"]
+    assert [r["kind"] for r in records] == ["trade"], "有成交就只发成交信，信号依据写在同一封里"
+    trade = records[0]
+    assert "实盘" in trade["subject"] and "成交" in trade["subject"]
+    assert "空仓→BTC" in trade["subject"]
+    assert "结论" in trade["body"] and "依据" in trade["body"] and "参数" in trade["body"]
+    assert "BTCUSDT buy" in trade["body"] and "实测" in trade["body"]
 
 
 def _alt_cfg(tmp_path, text: str):
@@ -202,8 +203,9 @@ def test_dry_run_marks_practice_tag(tmp_path):
     engine.step(panel, now=_now_after(panel))
 
     records = _queued(cfg)
-    assert sorted(r["kind"] for r in records) == ["signal", "trade"]
+    assert [r["kind"] for r in records] == ["trade"]
     assert all("纸面演练" in r["subject"] for r in records)
+    assert "设定" in records[0]["body"], "dry-run 走纸面撮合，滑点是设定值不是实测"
 
 
 def test_recovered_fill_queues_trade_mail(tmp_path):
@@ -228,7 +230,8 @@ def test_recovered_fill_queues_trade_mail(tmp_path):
     assert engine._resolve_pending(st) is True
 
     (record,) = [r for r in _queued(cfg) if r["kind"] == "trade"]
-    assert "BTCUSDT buy 1 @ 142.5" in record["body"]
+    assert "BTCUSDT buy" in record["body"] and "1 @ 142.5" in record["body"]
+    assert "按信号成交 BTC" in record["body"], "手工恢复时没有信号上下文，结论要退到成交标的"
     assert "成交" in record["subject"] and "实盘" in record["subject"]
 
 
@@ -245,8 +248,8 @@ def test_kill_switch_queues_alert(tmp_path):
 
     assert res.skipped and "kill_switch" in res.reason
     (record,) = _queued(cfg)
-    assert record["kind"] == "risk" and "kill_switch" in record["subject"]
-    assert "手动停手" in record["body"]
+    assert record["kind"] == "risk" and "停机" in record["subject"]
+    assert "kill_switch" in record["body"] and "手动停手" in record["body"]
 
 
 def test_stale_data_queues_alert_once(tmp_path):
@@ -261,7 +264,8 @@ def test_stale_data_queues_alert_once(tmp_path):
     assert first.skipped and second.skipped
     records = _queued(cfg)
     assert [r["kind"] for r in records] == ["risk"], "同一故障一小时内只报一次"
-    assert "stale_live_data" in records[0]["subject"] and "16.0h" in records[0]["body"]
+    assert "数据过期" in records[0]["subject"]
+    assert "stale_live_data" in records[0]["body"] and "16.0h" in records[0]["body"]
 
 
 def test_reconcile_drift_queues_alert(tmp_path):
@@ -276,7 +280,8 @@ def test_reconcile_drift_queues_alert(tmp_path):
 
     assert res.skipped and res.reason.startswith("reconcile_drift")
     (record,) = [r for r in _queued(cfg) if r["kind"] == "risk"]
-    assert "reconcile_drift" in record["subject"] and "--sync" in record["body"]
+    assert "对账漂移" in record["subject"] and "reconcile_drift" in record["body"]
+    assert "--sync" in record["body"]
 
 
 def test_pending_order_queues_alert(tmp_path):
@@ -289,10 +294,10 @@ def test_pending_order_queues_alert(tmp_path):
 
     assert res.skipped and res.reason == "pending_order"
     records = _queued(cfg)
-    subjects = [r["subject"] for r in records if r["kind"] == "risk"]
-    assert subjects == ["实盘 告警 pending_order"]
-    assert "仍未确认" in next(r for r in records if r["kind"] == "risk")["body"]
-    assert sorted(r["kind"] for r in records) == ["risk", "signal"]
+    risk = next(r for r in records if r["kind"] == "risk")
+    assert "实盘 告警 订单未确认 ·" in risk["subject"]
+    assert "pending_order" in risk["body"] and "仍未确认" in risk["body"]
+    assert sorted(r["kind"] for r in records) == ["risk", "signal"], "没成交时兜一封简版信号信"
 
 
 def test_unknown_order_queues_alert(tmp_path):
@@ -307,8 +312,8 @@ def test_unknown_order_queues_alert(tmp_path):
 
     assert res.skipped and res.reason == "pending_order"
     subjects = [r["subject"] for r in _queued(cfg) if r["kind"] == "risk"]
-    assert "实盘 告警 order_unknown" in subjects
-    assert any("连接被重置" in r["body"] for r in _queued(cfg))
+    assert any("下单结果未知" in s for s in subjects)
+    assert any("order_unknown" in r["body"] and "连接被重置" in r["body"] for r in _queued(cfg))
 
 
 def test_rejected_order_queues_alert(tmp_path):
@@ -321,8 +326,8 @@ def test_rejected_order_queues_alert(tmp_path):
 
     bodies = [r["body"] for r in _queued(cfg) if r["kind"] == "risk"]
     subjects = [r["subject"] for r in _queued(cfg) if r["kind"] == "risk"]
-    assert any("order_rejected" in s for s in subjects)
-    assert any("BTCUSDT buy" in b for b in bodies)
+    assert any("订单被拒" in s for s in subjects)
+    assert any("order_rejected" in b and "BTCUSDT buy" in b for b in bodies)
     assert "trade" not in _kinds(cfg), "没成交就不该有成交信"
 
 
@@ -335,7 +340,8 @@ def test_account_error_queues_alert(tmp_path):
 
     assert res.skipped and res.reason == "exchange_account_error"
     (record,) = [r for r in _queued(cfg) if r["kind"] == "risk"]
-    assert "exchange_account_error" in record["subject"] and "502" in record["body"]
+    assert "余额接口异常" in record["subject"]
+    assert "exchange_account_error" in record["body"] and "502" in record["body"]
 
 
 # ---------- 旁路纪律 ----------

@@ -155,57 +155,60 @@ class PaperEngine:
         broker.positions = dict(st.positions)
         result = StepResult()
         prices: dict[str, float] = {}
+        # 一次 step 一封信：跨多根 bar 补跑时把成交攒起来，末尾统一 flush
+        batch = hooks.Batch(
+            self.cfg, mode=self.cfg.execution.mode, journal=self.journal_path, measured=False,
+            counters=lambda: {"trades": st.trades, "fees_paid": st.fees_paid},
+            enabled=self.notify_enabled,
+        )
 
-        for bar in pending:
-            prices = {s: float(panel.at[bar, s]) for s in panel.columns if pd.notna(panel.at[bar, s])}
-            row = weights.loc[bar]
-            target = {s: float(w) for s, w in row.items() if w > 0 and s in prices}
-            target_set = sorted(target)
-            changed = target_set != sorted(st.last_target)
+        try:
+            for bar in pending:
+                prices = {s: float(panel.at[bar, s]) for s in panel.columns if pd.notna(panel.at[bar, s])}
+                row = weights.loc[bar]
+                target = {s: float(w) for s, w in row.items() if w > 0 and s in prices}
+                target_set = sorted(target)
+                changed = target_set != sorted(st.last_target)
+                snapshot = _bar_snapshot(momentum, weights, bar, self.cfg)
 
-            self._audit(
-                "signal", "bar_snapshot", previous=sorted(st.last_target),
-                **_bar_snapshot(momentum, weights, bar, self.cfg),
-            )
-            if changed:
-                self._audit(
-                    "signal", "bar_decision", bar=str(bar), target=target_set or ["USDT"],
-                    previous=sorted(st.last_target),
-                    momentum={s: round(float(momentum.at[bar, s]), 6) for s in target if pd.notna(momentum.at[bar, s])},
-                )
-
-            equity_before = broker.equity(prices)
-            if changed and self.notify_enabled:
-                hooks.signal_change(
-                    self.cfg, mode=self.cfg.execution.mode, bar=bar,
-                    previous=sorted(st.last_target), target=target_set,
-                    momentum={s: float(momentum.at[bar, s]) for s in target if pd.notna(momentum.at[bar, s])},
-                    prices=prices, equity=equity_before,
-                )
-            if target_set or st.positions:
-                fills = broker.rebalance(target, prices)
-                equity_after = broker.equity(prices)
-                self._apply_fills(
-                    st, fills, bar, equity_after,
-                    prices=prices, target=target_set, equity_before=equity_before,
-                )
-                result.fills.extend(f.to_dict() for f in fills)
-                if fills and self.notify_enabled:
-                    hooks.fills(
-                        self.cfg, mode=self.cfg.execution.mode, bar=bar,
-                        fills=result.fills[-len(fills):],
-                        equity_before=equity_before, equity_after=equity_after,
+                self._audit("signal", "bar_snapshot", previous=sorted(st.last_target), **snapshot)
+                if changed:
+                    self._audit(
+                        "signal", "bar_decision", bar=str(bar), target=target_set or ["USDT"],
+                        previous=sorted(st.last_target),
+                        momentum={s: round(float(momentum.at[bar, s]), 6) for s in target if pd.notna(momentum.at[bar, s])},
                     )
 
-            st.last_bar = str(bar)
-            st.last_target = target_set
-            st.cash = broker.cash
-            st.positions = dict(broker.positions)
-            eq = broker.equity(prices)
-            _push_equity(st, str(bar), eq)
-            _append_equity(self.equity_path, st, bar, prices, eq, durable=self._durable)
-            save_state(self.state_path, st)
-            result.processed += 1
+                equity_before = broker.equity(prices)
+                if changed:
+                    batch.note_signal(
+                        bar=bar, previous=sorted(st.last_target), target=target_set,
+                        rows=snapshot["rows"],
+                        momentum={s: float(momentum.at[bar, s]) for s in target if pd.notna(momentum.at[bar, s])},
+                        prices=prices, equity=equity_before,
+                    )
+                if target_set or st.positions:
+                    fills = broker.rebalance(target, prices)
+                    equity_after = broker.equity(prices)
+                    payloads = self._apply_fills(
+                        st, fills, bar, equity_after,
+                        prices=prices, target=target_set, equity_before=equity_before,
+                    )
+                    result.fills.extend(payloads)
+                    if payloads:
+                        batch.add_fills(payloads, equity_before=equity_before, equity_after=equity_after)
+
+                st.last_bar = str(bar)
+                st.last_target = target_set
+                st.cash = broker.cash
+                st.positions = dict(broker.positions)
+                eq = broker.equity(prices)
+                _push_equity(st, str(bar), eq)
+                _append_equity(self.equity_path, st, bar, prices, eq, durable=self._durable)
+                save_state(self.state_path, st)
+                result.processed += 1
+        finally:
+            batch.flush()
 
         result.equity = broker.equity(prices) if prices else st.equity(self._prices(panel, panel.index[-1]))
         self._reconcile(st, broker, prices)
@@ -233,7 +236,8 @@ class PaperEngine:
         return {s: float(panel.at[bar, s]) for s in panel.columns if pd.notna(panel.at[bar, s])}
 
     def _apply_fills(self, st: PaperState, fills: list[Fill], bar, equity_after: float, *,
-                     prices: dict[str, float], target: list[str], equity_before: float) -> None:
+                     prices: dict[str, float], target: list[str], equity_before: float) -> list[dict]:
+        payloads = []
         for f in fills:
             st.apply_fill(f.symbol, f.side, f.qty, f.price)
             signal_close = prices.get(f.symbol)
@@ -254,6 +258,9 @@ class PaperEngine:
             st.trades += 1
             st.fees_paid += f.fee
             self._audit("order", "fill", **rec)
+            payloads.append({**f.to_dict(), "bar": str(bar), "ts": rec["ts"],
+                             "slippage_bps": slip, "signal_price": signal_close})
+        return payloads
 
     def _reconcile(self, st: PaperState, broker: PaperBroker, prices: dict[str, float]) -> None:
         persisted = st.equity(prices) if prices else None

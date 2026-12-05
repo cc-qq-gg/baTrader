@@ -98,25 +98,39 @@ uv run batrader resume              # 解除停机
 - `notify/outbox.py` 队列：`data/state/outbox/{pending,sending,dead}`，
   认领靠 `os.rename` 的原子性，两个排空进程同时跑也不会重发；失败按 `attempts` 回队，
   5 次进死信；`sending/` 里超过 1800s 的残file由下次唤醒回收。
+- `notify/ledger.py` 记账对照表：只读 `journal.jsonl` 尾部 64KB，按 FIFO 把买/卖腿配成
+  一笔笔「费后收益 + 持有根数 + 费用 + 滑点」，给成交信当"最近十笔"。不改 journal 结构，
+  坏行、老格式（没有 `slippage_bps`）一律跳过，读不出就退化成空。
+- `notify/letters.py` 信件正文：主题自带中文结论与 bar 时间（`mail.py` 按主题限流 1800s，
+  撞主题会吃掉第二封），正文纯文本按全角宽度对齐，同时挂一份 480px 手机优先的 HTML，
+  两版共用同一批数字，避免"纯文本一套、HTML 一套"的漂移。
 - `notify/hooks.py` 触发点：把执行事件翻译成信件，再入队并 `Popen` 一个
-  `python -m batrader.notify.outbox <config>` 子进程排空。
+  `python -m batrader.notify.outbox <config>` 子进程排空。`hooks.Batch` 是一次 step 的攒批器，
+  跨多根 bar 补跑时合成一封，不会让一次停机变成 N 封信。
 
 **为什么不让引擎直接发信**：最坏 3×15s 超时 + 退避 ≈ 50s，会吃掉 4h 调仓窗口。
-现在交易路径上只有一次本地写文件 + 一次 `Popen`，实测 **≈1ms/封**（含 spawn ≈5ms），
-SMTP 的延迟与重试全部挡在子进程里；`outbox/drainer.json` 保证同时只有一个排空进程。
+现在交易路径上只有一次本地写文件 + 一次 `Popen`，实测 **≈3ms/封**（含 64KB journal 尾读），
+一次 step 只落一封 → 相对 141ms 的纸面 step 约 +3%，SMTP 的延迟与重试全部挡在子进程里；
+`outbox/drainer.json` 保证同时只有一个排空进程。
 
-三类触发点（纸面与实盘同一套）：
+两类信件，详略刻意不对称（成交才需要复盘，其余只要一眼看懂该干什么）：
 
-| 类别 | 主题样式 | 说明 |
+| 类别 | 主题样式 | 内容 |
 | --- | --- | --- |
-| 调仓信号 | `实盘 调仓 2026-12-04 08:00 · BTCUSDT → ETHUSDT` | 目标标的变化时才发，带动量、价格与权益 |
-| 成交 | `实盘 成交 2026-12-04 08:00 · BTCUSDT` | 每条成交腿一封（含数量、成交价、费用、滑点 bps）；断线后查回的成交同样发信 |
-| 风险/异常 | `实盘 告警 stale_live_data` | kill switch、无数据/数据陈旧、行情或账户接口异常、对账漂移、挂单未确认、下单结果未知、订单被拒，以及调度器 tick 异常 |
+| 成交（做重） | `纸面 4h 成交 UNI→USDT -11.83% · 11-05 12:00 · 滑点 6.0bp` | 结论 / 依据（N 根动量排名、开平仓线）/ 成交明细（成交价 vs 信号 bar 收盘价、滑点、费用、下单延迟）/ 最近十笔费后对比 + 持仓中浮盈 / 累计磨损 / 参数 |
+| 换仓信号（兜底） | `实盘 4h 换仓信号 BTC→ETH · 12-05 12:00（未成交）` | 只在目标变了却没成交时发，≤5 行：结论 / 动量 / 原因 / 处理 |
+| 风险/异常 | `实盘 告警 数据过期 · 12-05 12:00` | ≤5 行：结论 / 详情 / 处理（可直接复制的命令）/ 内部码 |
+
+有成交就只发成交信（信号依据写在同一封里），没成交才兜一封简版信号信。
+滑点必须区分来源：**实测** = 交易所回填均价（live），**设定** = `paper_slippage_bps`
+（纸面与 `--dry-run` 走纸面撮合，写成实测就是把估算读成测量）。
+告警主题里的中文短语来自 `letters.REASON_TEXT`（覆盖 kill switch、无数据/数据陈旧、行情或账户接口
+异常、对账漂移、挂单未确认、下单结果未知、订单被拒、调度器 tick 异常），没进表的原因退回内部码。
 
 告警按原因冷却 3600s（`logs/mail_alerts.json`）：调度器每 300s 醒一次，不去重会被同一故障刷爆。
 `--dry-run` 演练发的信前缀是 `纸面演练`，`PaperEngine` 是 `纸面`，实盘是 `实盘`。
 `backtest`/`paper --replay` 全程静默（上万根历史 bar 一封都不该发）。
-发信是旁路：队列写失败（磁盘满、权限错）只记 `enqueue_error`，绝不打断下单与落盘。
+发信是旁路：队列写失败（磁盘满、权限错）只记 `enqueue_error`/`notify_error`，绝不打断下单与落盘。
 
 ```bash
 uv run batrader mail --check              # 配置摘要 + 队列积压，不联网（默认动作）
@@ -215,7 +229,9 @@ src/batrader/
   execution/scheduler.py    轮询调度与心跳
   notify/mail.py            SMTP 投递内核：超时、退避重试、同主题限流、投递日志
   notify/outbox.py          发信队列与子进程排空（pending/sending/dead）
-  notify/hooks.py           调仓/成交/风险三类触发点，把事件翻译成信件
+  notify/ledger.py          journal 尾块腿配对：最近十笔费后、持有根数、累计磨损
+  notify/letters.py         信件正文：主题结论 + 纯文本全角对齐 + 480px HTML + 告警文案表
+  notify/hooks.py           触发点与 step 级攒批（一次 step 一封成交信），把事件翻译成信件
   web/app.py + templates/   本地看板（标准页 + /api/momentum 数据接口）
   web/static/vendor/        lightweight-charts 静态分发
   cli.py                    命令行入口

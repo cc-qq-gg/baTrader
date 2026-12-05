@@ -2,131 +2,165 @@
 
 这里的函数必须永远「哑」：磁盘满、配置坏、队列异常都只能记日志、返回 None，
 绝不能把异常抛回 `step()`——发信是旁路，交易路径不能因为它停下来。
+
+`Batch` 是一次 step 的攒批器：跨多根 bar 补跑时把成交合成一封，有成交就不再多发
+信号信（两封信说同一件事就是刷屏），没成交才兜一封简版信号信。
 """
 
 from __future__ import annotations
 
-import html as html_lib
 import json
 import time
 from datetime import datetime, timezone
 from pathlib import Path
 
 from ..config import AppConfig
-from . import mail, outbox
+from . import ledger, letters, mail, outbox
 
-MODE_TAG = {"paper": "纸面", "live": "实盘"}
+MODE_TAG = letters.MODE_TAG
 ALERT_COOLDOWN_SECONDS = 3600.0   # 同一个故障一小时内只报一次：调度器每 300s 醒一次，否则会被刷爆
 
 
 def _tag(mode: str | None) -> str:
-    return MODE_TAG.get(mode or "", mode or "系统")
+    return letters.tag(mode)
 
 
-def _num(value, digits: int = 2) -> str:
-    """去掉尾随零的千分位数字：0.50000 → 0.5，3000 → 3,000（用于数量与价格）。"""
+def _enqueue(cfg: AppConfig, kind: str, letter: letters.Letter) -> Path | None:
     try:
-        text = f"{float(value):,.{digits}f}"
-    except (TypeError, ValueError):
-        return "—"
-    return text.rstrip("0").rstrip(".") if "." in text else text
-
-
-def _money(value) -> str:
-    """金额固定两位小数，不做尾随零裁剪：手续费 5.70 写成 5.7 会读成另一个数。"""
-    try:
-        return f"{float(value):,.2f}"
-    except (TypeError, ValueError):
-        return "—"
-
-
-def _pct(value, digits: int = 2) -> str:
-    try:
-        return f"{float(value) * 100:.{digits}f}%"
-    except (TypeError, ValueError):
-        return "—"
-
-
-def _render(rows: list[tuple[str, str]]) -> tuple[str, str]:
-    """信件正文：纯文本用「键  值」两空格对齐，HTML 用等宽字体保排版；键为空即整行文本。"""
-    text = "\n".join(v if not k else f"{k}  {v}" for k, v in rows)
-    parts = [html_lib.escape(str(v)) if not k else f"{html_lib.escape(str(k))}　{html_lib.escape(str(v))}"
-             for k, v in rows]
-    return text, f'<div style="font-family:Menlo,Consolas,monospace;font-size:13px">{"<br>".join(parts)}</div>'
-
-
-def _enqueue(cfg: AppConfig, kind: str, subject: str, rows: list[tuple[str, str]], detail: str = "") -> Path | None:
-    body, html_body = _render(rows)
-    if detail:
-        body = f"{detail}\n\n{body}"
-        html_body = f"<div>{html_lib.escape(detail)}</div>{html_body}"
-    try:
-        path = outbox.enqueue(cfg, kind, subject, body, html_body)
+        path = outbox.enqueue(cfg, kind, letter.subject, letter.body, letter.html)
     except Exception as exc:  # noqa: BLE001 —— 发信旁路：任何异常都不能回到交易路径
-        mail.write_log(cfg, "enqueue_error", subject, f"{type(exc).__name__}: {exc}")
+        mail.write_log(cfg, "enqueue_error", letter.subject, f"{type(exc).__name__}: {exc}")
         return None
     if path is not None:
         try:
             outbox.spawn_drain(cfg)
         except Exception as exc:  # noqa: BLE001
-            mail.write_log(cfg, "drain_spawn_error", subject, f"{type(exc).__name__}: {exc}")
+            mail.write_log(cfg, "drain_spawn_error", letter.subject, f"{type(exc).__name__}: {exc}")
     return path
 
 
 def signal_change(cfg: AppConfig, *, mode: str | None, bar, previous: list[str], target: list[str],
                   momentum: dict[str, float] | None = None, prices: dict[str, float] | None = None,
-                  equity: float | None = None) -> Path | None:
-    prev = " → ".join(previous) if previous else "空仓"
-    new = " → ".join(target) if target else "空仓持 USDT"
-    bar_text = str(bar)[:16]
-    rows: list[tuple[str, str]] = [("bar", bar_text), ("变更", f"{prev} → {new}")]
-    for sym in target or previous:
-        m = (momentum or {}).get(sym)
-        p = (prices or {}).get(sym)
-        rows.append((sym, f"动量 {_pct(m)}" + (f" · 价 {_num(p, 6)}" if p is not None else "")))
-    if equity is not None:
-        rows.append(("权益", f"{_money(equity)} USDT"))
-    return _enqueue(cfg, "signal", f"{_tag(mode)} 调仓 {bar_text} · {prev} → {new}", rows)
+                  equity: float | None = None, reason: str = "") -> Path | None:
+    """目标变了却没成交时的兜底信：只给结论与处理，细节留给成交信。"""
+    letter = letters.signal(cfg, mode=mode, bar=bar, previous=previous, target=target,
+                            momentum=momentum, prices=prices, equity=equity, reason=reason)
+    return _enqueue(cfg, "signal", letter)
 
 
 def fills(cfg: AppConfig, *, mode: str | None, bar, fills: list[dict],
-          equity_before: float | None = None, equity_after: float | None = None) -> Path | None:
-    bar_text = str(bar)[:16]
-    rows: list[tuple[str, str]] = []
-    fee_total = 0.0
-    for f in fills:
-        fee = f.get("fee") or 0.0
-        fee_total += float(fee)
-        slip = f.get("slippage_bps")
-        leg = (f"{f.get('symbol')} {f.get('side')} {_num(f.get('qty'), 8)}"
-               f" @ {_num(f.get('price'), 6)} · 费 {_money(fee)}")
-        if slip is not None:
-            leg += f" · 滑点 {_num(slip)}bp"
-        rows.append(("", leg))
-    if equity_before is not None and equity_after is not None:
-        rows.append(("权益", f"{_money(equity_before)} → {_money(equity_after)} USDT"))
-    rows.append(("手续费合计", _money(fee_total)))
-    n = len(fills)
-    symbols = " + ".join(str(f.get("symbol")) for f in fills if f.get("symbol")) or f"{n} 笔"
-    return _enqueue(cfg, "trade", f"{_tag(mode)} 成交 {bar_text} · {symbols}", rows)
+          equity_before: float | None = None, equity_after: float | None = None,
+          signal: dict | None = None, measured: bool | None = None,
+          journal=None, counters: dict | None = None) -> Path | None:
+    """成交信：主题给结论，正文写信号依据、成交价 vs 信号价、最近十笔与累计磨损。"""
+    if measured is None:
+        measured = str(mode) == "live"
+    interval = cfg.strategy.interval
+    if journal:
+        book = ledger.read_legs(journal, interval=interval)
+        legs, open_lots = book["legs"], book["open"]
+    else:
+        legs, open_lots = [], []
+    letter = letters.trade(
+        cfg, mode=mode, bar=bar, fills=fills, signal=signal,
+        equity_before=equity_before, equity_after=equity_after, measured=measured,
+        legs=legs, open_lots=open_lots,
+        stats=ledger.summarize(legs) if legs else None,
+        counters=counters, prices=(signal or {}).get("prices"),
+    )
+    return _enqueue(cfg, "trade", letter)
 
 
 def alert(cfg: AppConfig, *, mode: str | None = None, reason: str, detail: str = "",
           cooldown: float = ALERT_COOLDOWN_SECONDS) -> Path | None:
-    subject = f"{_tag(mode)} 告警 {reason}"
+    subject = f"{_tag(mode)} 告警 {letters.reason_text(reason)[0]}"
     state = _read_cooldown(cfg)
     now = time.time()
     if now - float(state.get(reason, 0.0)) < cooldown:
         mail.write_log(cfg, "skipped_cooldown", subject)
         return None
-    path = _enqueue(cfg, "risk", subject, _alert_rows(reason, detail), detail=detail)
+    try:
+        letter = letters.alert(cfg, mode=mode, reason=reason, detail=detail)
+    except Exception as exc:  # noqa: BLE001
+        mail.write_log(cfg, "enqueue_error", subject, f"{type(exc).__name__}: {exc}")
+        return None
+    path = _enqueue(cfg, "risk", letter)
     if path is not None:
         _write_cooldown(cfg, reason, now, state)
     return path
 
 
-def _alert_rows(reason: str, detail: str) -> list[tuple[str, str]]:
-    return [("原因", reason), ("时间", datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"))]
+class Batch:
+    """一次 step 的信件攒批器：成交合并成一封，无成交才降级为简版信号信。"""
+
+    def __init__(self, cfg: AppConfig, *, mode: str | None = None, journal=None,
+                 measured: bool | None = None, counters=None, enabled: bool = True):
+        self.cfg = cfg
+        self.mode = mode
+        self.journal = journal
+        self.measured = measured
+        self.counters = counters
+        self.enabled = enabled
+        self._sent = False
+        self.fill_rows: list[dict] = []
+        self.signal_ctx: dict | None = None
+        self.equity_before: float | None = None
+        self.equity_after: float | None = None
+        self.last_bar = None
+
+    def note_signal(self, *, bar, previous, target, rows=None, momentum=None, prices=None,
+                    equity=None, reason: str = "") -> None:
+        strategy = self.cfg.strategy
+        self.last_bar = bar
+        self.signal_ctx = {
+            "bar": str(bar), "previous": list(previous or []), "target": list(target or []),
+            "rows": rows or [], "momentum": momentum or {}, "prices": prices or {},
+            "equity": equity, "reason": reason,
+            "entry": strategy.entry, "exit": strategy.exit,
+            "top_k": strategy.top_k, "n": strategy.n, "cost_bps": strategy.cost_bps,
+        }
+
+    def add_fills(self, fills: list[dict], *, equity_before: float | None = None,
+                  equity_after: float | None = None) -> None:
+        bar = (self.signal_ctx or {}).get("bar") or str(self.last_bar or "")
+        for fill in fills:
+            fill.setdefault("bar", bar)
+            # 主题取最后一笔所在的 bar；正文里每笔各自带自己的时间
+            self.last_bar = fill["bar"]
+        self.fill_rows.extend(fills)
+        if equity_before is not None and self.equity_before is None:
+            self.equity_before = equity_before
+        if equity_after is not None:
+            self.equity_after = equity_after
+
+    def flush(self) -> None:
+        """落信；这一步在 step 的 finally 里调用，任何异常都只记日志。"""
+        if not self.enabled or self._sent:
+            return
+        self._sent = True
+        try:
+            if self.fill_rows:
+                try:
+                    counters = self.counters() if callable(self.counters) else self.counters
+                except Exception:  # noqa: BLE001 —— 累计数字取不到也不该吃掉这封成交信
+                    counters = None
+                fills(self.cfg, mode=self.mode, bar=self.last_bar, fills=self.fill_rows,
+                      equity_before=self.equity_before, equity_after=self.equity_after,
+                      signal=self.signal_ctx, measured=self.measured,
+                      journal=self.journal, counters=counters)
+            elif self.signal_ctx:
+                ctx = self.signal_ctx
+                signal_change(self.cfg, mode=self.mode, bar=ctx["bar"], previous=ctx["previous"],
+                              target=ctx["target"], momentum=ctx["momentum"],
+                              prices=ctx["prices"], equity=ctx["equity"], reason=ctx["reason"])
+        except Exception as exc:  # noqa: BLE001 —— 攒批发信也不能回到交易路径
+            mail.write_log(self.cfg, "notify_error", str(self.last_bar or ""),
+                           f"{type(exc).__name__}: {exc}")
+        self.fill_rows = []
+
+
+def _utc_now() -> datetime:
+    return datetime.now(timezone.utc)
 
 
 def _cooldown_path(cfg: AppConfig) -> Path:

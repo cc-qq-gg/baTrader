@@ -76,6 +76,16 @@ class LiveEngine:
 
     def step(self, panel: pd.DataFrame | None = None, *, now: datetime | None = None,
              check_staleness: bool = True) -> StepResult:
+        """把发信攒成一次 step 一封：有成交只发成交信，没成交才兜一封简版信号信。"""
+        batch = hooks.Batch(self.cfg, mode=self.notify_mode, journal=self.journal_path,
+                            measured=not self.dry_run, enabled=self.notify_enabled)
+        try:
+            return self._step(panel, now=now, check_staleness=check_staleness, batch=batch)
+        finally:
+            batch.flush()
+
+    def _step(self, panel: pd.DataFrame | None = None, *, now: datetime | None = None,
+              check_staleness: bool = True, batch: hooks.Batch) -> StepResult:
         killed, reason = self.is_killed()
         if killed:
             self._audit("execution", "skip", reason="kill_switch", detail=reason)
@@ -119,6 +129,7 @@ class LiveEngine:
 
         st = self.load()
         prices = self._prices(panel, panel.index[-1])
+        batch.counters = lambda: {"trades": st.trades, "fees_paid": st.fees_paid}
         try:
             if st is None:
                 st = self._bootstrap(panel, prices)
@@ -134,7 +145,7 @@ class LiveEngine:
                         )
                         return StepResult(skipped=True, reason=f"reconcile_drift:{drift['pct']:.2f}%",
                                           equity=drift["exchange_equity"])
-                    if not self._resolve_pending(st):
+                    if not self._resolve_pending(st, batch=batch):
                         cids = [p["client_order_id"] for p in st.pending_orders]
                         self._alert("pending_order",
                                     f"{len(cids)} 笔订单仍未确认 {cids}，本轮不下新单")
@@ -167,10 +178,8 @@ class LiveEngine:
             row = weights.loc[bar]
             target = {s: float(w) for s, w in row.items() if w > 0 and s in bar_prices}
             target_set = sorted(target)
-            self._audit(
-                "signal", "bar_snapshot", previous=sorted(st.last_target),
-                **_bar_snapshot(momentum, weights, bar, self.cfg),
-            )
+            snapshot = _bar_snapshot(momentum, weights, bar, self.cfg)
+            self._audit("signal", "bar_snapshot", previous=sorted(st.last_target), **snapshot)
             if target_set != sorted(st.last_target):
                 self._audit(
                     "signal", "bar_decision", bar=str(bar), target=target_set or ["USDT"],
@@ -178,21 +187,20 @@ class LiveEngine:
                     momentum={s: round(float(momentum.at[bar, s]), 6) for s in target
                               if pd.notna(momentum.at[bar, s])},
                 )
-                if self.notify_enabled:
-                    hooks.signal_change(
-                        self.cfg, mode=self.notify_mode, bar=bar,
-                        previous=sorted(st.last_target), target=target_set,
-                        momentum={s: float(momentum.at[bar, s]) for s in target
-                                  if pd.notna(momentum.at[bar, s])},
-                        prices=bar_prices, equity=self._local_equity(st, bar_prices),
-                    )
+                batch.note_signal(
+                    bar=bar, previous=sorted(st.last_target), target=target_set,
+                    rows=snapshot["rows"],
+                    momentum={s: float(momentum.at[bar, s]) for s in target
+                              if pd.notna(momentum.at[bar, s])},
+                    prices=bar_prices, equity=self._local_equity(st, bar_prices),
+                )
 
             if self.dry_run:
-                fills = self._dry_run_rebalance(st, target, bar_prices, bar)
+                fills = self._dry_run_rebalance(st, target, bar_prices, bar, batch=batch)
                 result.fills.extend(fills)
             else:
                 try:
-                    if not self._execute_target(st, target, bar_prices, bar):
+                    if not self._execute_target(st, target, bar_prices, bar, batch=batch):
                         self.save(st)
                         cids = [p["client_order_id"] for p in st.pending_orders]
                         self._alert("pending_order",
@@ -293,7 +301,8 @@ class LiveEngine:
                     positions={k: round(v, 10) for k, v in st.positions.items()})
         return st
 
-    def _execute_target(self, st: PaperState, target: dict[str, float], prices: dict[str, float], bar) -> bool:
+    def _execute_target(self, st: PaperState, target: dict[str, float], prices: dict[str, float], bar,
+                        *, batch: hooks.Batch | None = None) -> bool:
         """先卖后买；任一单未确认即返回 False，last_bar 不推进，下轮先恢复。"""
         min_notional = self.cfg.execution.live_min_rebalance_notional
         buffer = self.cfg.execution.live_fee_buffer
@@ -314,7 +323,7 @@ class LiveEngine:
                 self._audit("order", "skip", reason="dust", symbol=sym, side="sell", notional=round(notional, 6))
                 continue
             cid = client_order_id(bar, sym, "sell")
-            res = self._place(st, sym, "sell", qty, cid, price, equity, bar, target=sorted(target))
+            res = self._place(st, sym, "sell", qty, cid, price, equity, bar, target=sorted(target), batch=batch)
             if res is None or not res.done:
                 return False
 
@@ -342,14 +351,15 @@ class LiveEngine:
                             notional=round(qty * price, 6), min_notional=filters.min_notional)
                 continue
             cid = client_order_id(bar, sym, "buy")
-            res = self._place(st, sym, "buy", qty, cid, price, equity, bar, target=sorted(target))
+            res = self._place(st, sym, "buy", qty, cid, price, equity, bar, target=sorted(target), batch=batch)
             if res is None or not res.done:
                 return False
             free[self.quote] = max(0.0, free.get(self.quote, 0.0) - res.notional - res.fee_quote)
         return True
 
     def _place(self, st: PaperState, symbol: str, side: str, qty: float, cid: str,
-               price: float, equity: float, bar, *, target: list[str]) -> OrderResult | None:
+               price: float, equity: float, bar, *, target: list[str],
+               batch: hooks.Batch | None = None) -> OrderResult | None:
         self._audit("order", "submitted", bar=str(bar), symbol=symbol, side=side, qty=qty,
                     cid=cid, price=price, target_after=target, dry_run=self.dry_run)
         try:
@@ -366,11 +376,12 @@ class LiveEngine:
                         f"{symbol} {side} {qty} 下单结果未知（cid {cid}）：{exc}\n"
                         f"已记入待确认，下一轮按 clientOrderId 查回")
             return None
-        self._record_order(st, res, equity, bar, signal_price=price, target=target)
+        self._record_order(st, res, equity, bar, signal_price=price, target=target, batch=batch)
         return res
 
     def _record_order(self, st: PaperState, res: OrderResult, equity: float, bar, *,
-                      signal_price: float, target: list[str]) -> None:
+                      signal_price: float, target: list[str],
+                      batch: hooks.Batch | None = None) -> None:
         slip = _slippage_bps(res.side, res.avg_price, signal_price)
         rec = {
             "ts": utc_now_iso(),
@@ -390,11 +401,11 @@ class LiveEngine:
             st.trades += 1
             st.fees_paid += res.fee_quote
             self._audit("order", "fill", **rec)
-            if self.notify_enabled:
-                hooks.fills(self.cfg, mode=self.notify_mode, bar=bar, fills=[{
-                    "symbol": res.symbol, "side": res.side, "qty": res.filled_qty,
-                    "price": res.avg_price, "fee": res.fee_quote, "slippage_bps": slip,
-                }])
+            self._report_fills(st, batch, [{
+                "symbol": res.symbol, "side": res.side, "qty": res.filled_qty,
+                "price": res.avg_price, "fee": res.fee_quote, "slippage_bps": slip,
+                "signal_price": signal_price, "bar": str(bar), "ts": rec["ts"],
+            }], bar=bar)
         if res.done:
             st.pending_orders = [p for p in st.pending_orders if p["client_order_id"] != res.client_order_id]
         elif res.failed:
@@ -415,7 +426,7 @@ class LiveEngine:
                 })
             self._audit("order", "pending", **rec)
 
-    def _resolve_pending(self, st: PaperState) -> bool:
+    def _resolve_pending(self, st: PaperState, *, batch: hooks.Batch | None = None) -> bool:
         if not st.pending_orders:
             return True
         remaining: list[dict] = []
@@ -436,23 +447,24 @@ class LiveEngine:
                 st.trades += 1
                 st.fees_paid += new_fee
                 signal_close = p.get("signal_close")
+                slip = _slippage_bps(res.side, res.avg_price, signal_close)
+                ts = utc_now_iso()
                 append_journal(self.journal_path, {
-                    "ts": utc_now_iso(),
+                    "ts": ts,
                     "bar": p.get("bar"),
                     "signal_bar": p.get("bar"),
                     "signal_close": signal_close,
-                    "slippage_bps": _slippage_bps(res.side, res.avg_price, signal_close),
+                    "slippage_bps": slip,
                     "target_after": p.get("target_after") or [],
                     "recovered": True,
                     **res.to_dict(),
                 })
                 self._audit("order", "recovered_fill", **res.to_dict())
-                if self.notify_enabled:
-                    hooks.fills(self.cfg, mode=self.notify_mode, bar=p.get("bar"), fills=[{
-                        "symbol": res.symbol, "side": res.side, "qty": new_filled,
-                        "price": res.avg_price, "fee": new_fee,
-                        "slippage_bps": _slippage_bps(res.side, res.avg_price, signal_close),
-                    }])
+                self._report_fills(st, batch, [{
+                    "symbol": res.symbol, "side": res.side, "qty": new_filled,
+                    "price": res.avg_price, "fee": new_fee, "slippage_bps": slip,
+                    "signal_price": signal_close, "bar": str(p.get("bar") or ""), "ts": ts,
+                }], bar=p.get("bar"))
             if res.failed:
                 self._audit("order", "rejected", **res.to_dict())
             elif res.done:
@@ -468,7 +480,7 @@ class LiveEngine:
         return not remaining
 
     def _dry_run_rebalance(self, st: PaperState, target: dict[str, float], prices: dict[str, float],
-                           bar) -> list[dict]:
+                           bar, *, batch: hooks.Batch | None = None) -> list[dict]:
         self._broker.cash = st.cash
         self._broker.positions = dict(st.positions)
         equity_before = self._broker.equity(prices)
@@ -498,10 +510,23 @@ class LiveEngine:
             out.append(rec)
         st.cash = self._broker.cash
         st.positions = dict(self._broker.positions)
-        if out and self.notify_enabled:
-            hooks.fills(self.cfg, mode=self.notify_mode, bar=bar, fills=out,
-                        equity_before=equity_before, equity_after=equity)
+        if out:
+            self._report_fills(st, batch, out, bar=bar,
+                               equity_before=equity_before, equity_after=equity)
         return out
+
+    def _report_fills(self, st: PaperState, batch, fills: list[dict], *, bar,
+                      equity_before: float | None = None, equity_after: float | None = None) -> None:
+        """有批就入批（一次 step 一封成交信）；没批说明是手工恢复，直接发。"""
+        if batch is not None:
+            batch.add_fills(fills, equity_before=equity_before, equity_after=equity_after)
+            return
+        if not self.notify_enabled or not fills:
+            return
+        hooks.fills(self.cfg, mode=self.notify_mode, bar=bar, fills=fills,
+                    equity_before=equity_before, equity_after=equity_after,
+                    measured=not self.dry_run, journal=self.journal_path,
+                    counters={"trades": st.trades, "fees_paid": st.fees_paid})
 
     # ---------- helpers ----------
 
