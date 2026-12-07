@@ -7,6 +7,7 @@ import json
 import os
 import sys
 from datetime import datetime, timezone
+from dataclasses import replace
 from pathlib import Path
 
 import pandas as pd
@@ -15,6 +16,7 @@ from .config import ConfigError, has_binance_credentials, load_config, load_secr
 from .data.pipeline import data_status, fetch_all, fetch_recent, load_panel, validate_all
 from .execution.engine import PaperEngine
 from .execution.exchange import BinanceExchange, ExchangeError
+from .execution.health import run_account_check
 from .execution.live import LiveEngine
 from .execution.scheduler import run_loop
 from .logging_setup import AuditLog, setup_app_logger
@@ -292,6 +294,38 @@ def cmd_doctor(args) -> int:
     return 0
 
 
+def cmd_account(args) -> int:
+    """账户体检：只读查交易账户（余额/挂单/交易规则/时钟），异常走邮件告警，永不下单。"""
+    cfg, logger, audit = _ctx(args)
+    secrets = load_secrets()
+    # 探针只读，单次失败即结论；沿用交易路径的 3 次重试会让被墙的域卡两分钟
+    probe = replace(cfg, execution=replace(cfg.execution, live_max_retries=1))
+    try:
+        exchange = BinanceExchange(probe, secrets, audit, testnet=cfg.execution.testnet)
+        report = run_account_check(probe, secrets=secrets, exchange=exchange, audit=audit,
+                                   mail=not args.no_mail)
+    except (ConfigError, ExchangeError) as exc:
+        print(f"账户体检失败: {exc}", file=sys.stderr)
+        return 1
+
+    if args.json:
+        print(json.dumps(report.to_dict(), ensure_ascii=False, indent=2))
+        return 0 if report.ok else 1
+
+    equity = "读不出" if report.equity is None else f"{report.equity:,.2f} {report.quote}"
+    logger.info("账户体检 testnet=%s ok=%s codes=%s", report.testnet, report.ok,
+                [f.code for f in report.findings])
+    print(f"体检账户   {'测试网' if report.testnet else '主网'}  权益 {equity}  "
+          f"检查于 {report.checked_at or '—'}")
+    for finding in report.errors + report.warnings:
+        print(f"  {finding.line()}")
+    if not report.findings:
+        print("  · 账户正常：余额、挂单、交易规则与时钟都通过检查")
+    if report.mailed is not None:
+        print(f"告警邮件   已入队 {report.mailed.name}")
+    return 0 if report.ok else 1
+
+
 def cmd_status(args) -> int:
     cfg = load_config(args.config)
     rows = data_status(cfg)
@@ -405,6 +439,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     d = sub.add_parser("doctor", help="检查配置/密钥/数据")
     d.set_defaults(func=cmd_doctor)
+
+    ac = sub.add_parser("account", help="账户体检：只读检查交易账户，异常发邮件告警（可进 cron）")
+    ac.add_argument("--no-mail", action="store_true", help="只打印结果，不发异常告警邮件")
+    ac.add_argument("--json", action="store_true", help="输出 JSON，方便脚本/监控消费")
+    ac.set_defaults(func=cmd_account)
 
     m = sub.add_parser("mail", help="邮件通道自检 / 手工发信 / 排空队列")
     m.add_argument("--check", action="store_true", help="只打印配置与队列状态（默认行为）")

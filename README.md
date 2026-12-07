@@ -17,6 +17,7 @@ uv run batrader backtest          # 跑 10bp/20bp 两档回测，落盘 data/bac
 uv run batrader signal            # 打印最后一根已收盘 bar 的信号
 uv run batrader serve             # http://127.0.0.1:8770/ 本地看板
 uv run batrader mail --check      # 告警邮箱配置与队列积压（不联网）
+uv run batrader account           # 账户体检（只读，异常发邮件；配了密钥再跑，可进 cron）
 ```
 
 ## 本地看板
@@ -142,6 +143,46 @@ uv run batrader mail --drain              # 排空积压；有失败/死信返�
 **未接**：进程心跳丢失告警。`heartbeat.json` 只有写入方，调度器进程本身死了就没人发信，
 需要外部看门狗（launchd/cron 检查心跳时间戳）才能覆盖，留作后续。
 
+## 账户体检
+
+`execution/health.py` 把「交易账户到底还能不能用」变成一条可进 cron 的命令，异常直接走上面的告警通道。
+**全程只读**：只查余额、挂单、交易规则、时钟，任何路径都不会下单。
+
+```bash
+uv run batrader account              # 人读输出；有异常返回非 0，方便 cron 判定
+uv run batrader account --json       # 给监控消费
+uv run batrader account --no-mail    # 只查不发信（排障时用）
+```
+
+检查项分两级，**只有 error 才发信**：
+
+| error（账户已经跑不动） | warn（现在还能跑，但要知道） |
+| --- | --- |
+| `key_rejected` 密钥/权限/IP 白名单被拒、`timestamp_rejected` 签名时间戳出窗、`endpoint_unreachable` 交易域不可达、`account_unreadable` 余额读不出、`balance_negative` 余额出现负数、`orders_stuck` 交易所或本地有未完成单、`symbol_unavailable` 交易对不可交易或规则读不出、`account_drift` 账本与交易所权益/持仓超容差、`prices_unavailable` 估值价拿不到 | `key_missing` 没配密钥（跳过交易域，**永不发信**）、`balance_empty` 可用 USDT 为零、`clock_skew` 本机与交易所时钟偏差超 `live_max_clock_skew_seconds`、`orders_unreadable` 挂单查不到、`state_missing` 本地账本还没建 |
+
+三条设计上的取舍：
+
+- **没密钥绝不发信**：这命令按天/按小时跑，密钥没配就每天一封，邮箱会被"正常的未配置"刷爆。
+  同理 `warn` 级只进输出和审计，不进告警额度。
+- **断网不能报成密钥坏**：本机 `api.binance.com` 被重置、`testnet.binance.vision` 可达，
+  两类必须分开，否则配了代理就再也看不出是真密钥问题。ccxt 的请求级失败只带被请求的 URL、
+  业务错误一定带 `{"code":...}`，所以「有 URL 且没有 code」判传输失败。
+  真机实测：假密钥打测试网 → `fetch_balance 失败: binance {"code":-2014,"msg":"API-key format invalid."}`
+  正确归到 `key_rejected`；打被墙的主网域 → `endpoint_unreachable`。
+- **一次体检最多一封信**：走 `hooks.alert`，`reason=account_check:码+码`。冷却键是整个 reason，
+  所以同一组异常一小时内只报一次（实测第二次 `skipped_rate_limit`），异常组合一变就重新提醒；
+  详情里 error 行在前、warn 行补齐到 4 行，再带一行账户权益。
+
+接口报错原文要进日志和邮件，`health.scrub()` 先把 secrets 里任何 ≥6 字符的字符串值、
+以及 `api_key/secret/password/token/signature=` 这类赋值抹成 `***` 再截断 200 字符。
+这条是实测逼出来的：ccxt 的签名请求失败会把 `...&signature=8634ec23...` 整段带进报错文本。
+
+计时（同机）：一次完整体检 ≈0.08s；交易域被墙时 ≈24s（体检客户端把 `live_max_retries` 压到 1，
+否则 3 次重试 × 20s 超时会卡两分钟）。`_balance_equity` 已改为复用 `health.balance_equity`，
+体检和实盘对账共用同一套权益口径。
+
+体检不看调度器是否活着——那是心跳看门狗的活，见上面「未接」。
+
 ## 测试
 
 ```bash
@@ -190,7 +231,7 @@ uv run batrader live-state            # 查看实盘本地状态 JSON
   不受 api.binance.com 地区限制），ccxt 只加载 spot 市场；可用 `execution.data_api_base`
   覆盖或置空回退默认域。带密钥的交易客户端仍走 testnet/主网交易域。
 - **故障降级**：行情/余额失败写审计并跳过；下单异常记 `unknown` 订单，下轮查回，
-  绝不盲目重发。
+  绝不盲目重发。账户本身是否健康不靠交易顺带发现，由 `batrader account` 只读体检单独判定并告警。
 
 ## 当前边界（L3）
 
@@ -227,6 +268,7 @@ src/batrader/
   execution/exchange.py     ccxt 适配、交易规则取整、幂等下单与成交确认
   execution/live.py         实盘引擎：最近收盘 bar、部分成交恢复、余额对账与漂移拦截
   execution/scheduler.py    轮询调度与心跳
+  execution/health.py       账户体检：只读探针、异常分类、密钥抹除、单封告警
   notify/mail.py            SMTP 投递内核：超时、退避重试、同主题限流、投递日志
   notify/outbox.py          发信队列与子进程排空（pending/sending/dead）
   notify/ledger.py          journal 尾块腿配对：最近十笔费后、持有根数、累计磨损
@@ -281,5 +323,7 @@ L1 回测与 L2 纸面不需要 Binance 密钥；L3 实盘（含 testnet）才�
 - **L3（已完成）**：ccxt 实盘适配、交易规则取整、重试与幂等 clientOrderId、
   部分成交恢复、余额对账与漂移拦截、testnet 默认与主网显式确认、dry-run 演练。
 - **L3.5（已完成）**：调仓/成交/风险三类邮件告警，发信走 outbox + 独立子进程，不吃交易路径。
+- **L3.6（已完成）**：`batrader account` 账户体检，只读探针（余额/挂单/规则/时钟/漂移），
+  error 级才发信、一次一封，可进 cron；见「账户体检」。
 - **后续**：进程心跳丢失的外部看门狗（调度器自己死了就发不出信）、订单簿/限价单、
   独立风控覆盖层、长跑对账报表。

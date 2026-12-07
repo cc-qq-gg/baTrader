@@ -84,6 +84,7 @@ class ExecutionConfig:
     live_reconcile_tolerance_pct: float = 1.0
     live_min_rebalance_notional: float = 5.0
     live_fee_buffer: float = 0.002
+    live_max_clock_skew_seconds: float = 5.0
     data_api_base: str = "https://data-api.binance.vision"
 
     def __post_init__(self) -> None:
@@ -93,6 +94,8 @@ class ExecutionConfig:
             raise ConfigError("execution.live_order_timeout_seconds / live_order_poll_seconds 必须为正")
         if self.live_max_retries < 1:
             raise ConfigError("execution.live_max_retries 至少为 1")
+        if self.live_max_clock_skew_seconds <= 0:
+            raise ConfigError("execution.live_max_clock_skew_seconds 必须为正")
         if not 0 <= self.live_fee_buffer < 0.05:
             raise ConfigError("execution.live_fee_buffer 应在 [0, 0.05) 内")
 
@@ -192,6 +195,7 @@ def load_config(path: str | Path | None = None) -> AppConfig:
             live_reconcile_tolerance_pct=float(ex.get("live_reconcile_tolerance_pct", 1.0)),
             live_min_rebalance_notional=float(ex.get("live_min_rebalance_notional", 5.0)),
             live_fee_buffer=float(ex.get("live_fee_buffer", 0.002)),
+            live_max_clock_skew_seconds=float(ex.get("live_max_clock_skew_seconds", 5.0)),
             data_api_base=ex.get("data_api_base", "https://data-api.binance.vision"),
         ),
         web=WebConfig(host=wb.get("host", "127.0.0.1"), port=int(wb.get("port", 8770))),

@@ -46,6 +46,7 @@ live_max_retries = 3              # 行情/余额/下单（按 clientOrderId 查
 live_reconcile_tolerance_pct = 1.0  # 本地与交易所权益/持仓漂移超过 1% 即拦截
 live_min_rebalance_notional = 5.0   # 小于该金额的调仓不执行
 live_fee_buffer = 0.002             # 买入预留 0.2% 给手续费与滑点
+live_max_clock_skew_seconds = 5     # 账户体检：本机与交易所时钟偏差超过该值记一条 warn
 data_api_base = "https://data-api.binance.vision"  # 实盘行情公共域（免密钥，不受地区限制）
 
 [web]

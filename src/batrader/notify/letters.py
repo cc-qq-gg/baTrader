@@ -39,6 +39,8 @@ REASON_TEXT = {
     "order_rejected": ("订单被拒", "交易所拒单，仓位没按信号调整", "查数量精度与最小名义额；必要时 `batrader kill --reason rejected` 停手"),
     "order_unknown": ("下单结果未知", "下单接口异常，单子可能已经在交易所活着", "下一轮自动查回；确认前不要手工平仓"),
     "scheduler_exception": ("调度异常", "调度器本轮抛错", "看调度日志与 `batrader mail --check` 的队列状态"),
+    "account_check": ("账户体检异常", "交易账户没通过只读检查，实盘可能已经跑不动",
+                      "`batrader account` 重跑一次看全部项，逐条处理见详情"),
 }
 DEFAULT_REASON = ("运行异常", "执行链路抛错，本轮状态未知", "`batrader mail --check` 看队列，`batrader state` 看账户")
 
@@ -437,10 +439,12 @@ def alert(cfg, *, mode, reason, detail="", when=None) -> Letter:
     subject = f"{tag(mode)} 告警 {phrase} · {stamp(moment) if _bar_time(moment) else moment}"
     lines = [f"{cfg.strategy.name} · {tag(mode)} · {_now()} UTC",
              f"原因  {explain or phrase}",
-             f"处理  {action}",
-             f"内部码  {reason}"]
+             f"处理  {action}"]
     if detail:
-        lines.insert(2, f"详情  {detail}")
+        # 体检类告警的详情是多行清单：首行挂「详情」标签，续行缩进对齐，别把纯文本排歪
+        rows = str(detail).splitlines()
+        lines[2:2] = [f"详情  {rows[0]}"] + [f"      {row}" for row in rows[1:]]
+    lines.append(f"内部码  {reason}")
 
     blocks = [f'<div style="margin-top:18px;font-size:20px;font-weight:600;color:{DOWN}">'
               f'{esc(phrase)}</div>',

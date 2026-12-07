@@ -324,6 +324,23 @@ class BinanceExchange:
         except Exception:
             return None
 
+    def open_orders(self, symbol: str) -> list[dict]:
+        """只读：查该标的当前未完成订单。账户体检用，不参与下单流程。"""
+        client = self._ensure_trade()
+        rows = self._retry(
+            lambda: client.fetch_open_orders(self.to_ccxt(symbol)),
+            f"fetch_open_orders:{symbol}",
+        )
+        return rows or []
+
+    def market_active(self, symbol: str) -> bool:
+        market = self.load_markets().get(self.to_ccxt(symbol))
+        if market is None:
+            return False
+        if "active" in market:
+            return bool(market.get("active"))
+        return str(market.get("status", "")).upper() == "TRADING"
+
     def result_from_raw(
         self, raw: dict, symbol: str, side: str, cid: str, requested_qty: float, price_hint: float = 0.0
     ) -> OrderResult:

@@ -17,6 +17,7 @@ from ..strategy.momentum import compute_momentum, compute_weights
 from .broker import PaperBroker
 from .engine import StepResult, _append_equity, _bar_snapshot, _now, _push_equity, _slippage_bps
 from .exchange import BinanceExchange, ExchangeError, OrderResult, client_order_id
+from .health import balance_equity
 from .state import PaperState, append_journal, load_state, save_state
 
 
@@ -574,13 +575,8 @@ class LiveEngine:
         return {s: float(panel.at[bar, s]) for s in panel.columns if pd.notna(panel.at[bar, s])}
 
     def _balance_equity(self, free: dict[str, float], total: dict[str, float], prices: dict[str, float]) -> float:
-        equity = float(free.get(self.quote, 0.0))
-        for sym in self.cfg.strategy.universe:
-            qty = float(total.get(self._base(sym), 0.0))
-            price = prices.get(sym)
-            if qty > 0 and price is not None:
-                equity += qty * price
-        return equity
+        return balance_equity(free, total, quote=self.quote,
+                              universe=self.cfg.strategy.universe, prices=prices)
 
     def _local_equity(self, st: PaperState, prices: dict[str, float]) -> float:
         return st.equity(prices)
