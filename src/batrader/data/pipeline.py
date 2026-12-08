@@ -130,7 +130,7 @@ def fetch_recent(
             atomic_write_csv(merged, path)
 
             prev = read_json(cfg.data.manifest_path(symbol), default={}) or {}
-            manifest = build_manifest(merged, path, symbol, cfg.strategy.interval)
+            manifest = build_manifest(merged, path, symbol, cfg.strategy.interval, root=cfg.data.root)
             for key in ("source", "fetch_months", "fetch_days", "missing_days", "failed_days", "new_rows"):
                 if key in prev:
                     manifest[key] = prev[key]
@@ -215,7 +215,7 @@ def fetch_all(
                 merged = merged.sort_values("candle_begin_time").reset_index(drop=True)
 
             atomic_write_csv(merged, path)
-            manifest = build_manifest(merged, path, symbol, cfg.strategy.interval)
+            manifest = build_manifest(merged, path, symbol, cfg.strategy.interval, root=cfg.data.root)
             manifest.update(
                 {
                     "source": cfg.data.source,

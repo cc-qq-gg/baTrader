@@ -57,7 +57,19 @@ def read_json(path: Path, default=None):
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def build_manifest(df: pd.DataFrame, path: Path, symbol: str, interval: str) -> dict:
+def display_path(path: Path, root: Path | None = None) -> str:
+    """清单与审计里只写项目内相对路径，避免泄露本机绝对路径。"""
+    path = Path(path)
+    if root is not None:
+        try:
+            return path.resolve().relative_to(Path(root).resolve()).as_posix()
+        except ValueError:
+            pass
+    return str(path)
+
+
+def build_manifest(df: pd.DataFrame, path: Path, symbol: str, interval: str,
+                   root: Path | None = None) -> dict:
     if df.empty:
         return {
             "symbol": symbol,
@@ -73,7 +85,7 @@ def build_manifest(df: pd.DataFrame, path: Path, symbol: str, interval: str) -> 
     return {
         "symbol": symbol,
         "interval": interval,
-        "path": str(path),
+        "path": display_path(path, root),
         "rows": int(len(df)),
         "first": times.min().isoformat(),
         "last": times.max().isoformat(),
