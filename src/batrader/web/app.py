@@ -12,15 +12,16 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from jinja2 import Undefined
+from starlette.concurrency import run_in_threadpool
 
-from ..config import AppConfig, load_config
+from ..config import AppConfig, load_config, load_secrets
 from ..data.pipeline import data_status, load_panel
 from ..data.store import read_json
 from ..data.validate import interval_ms
 from ..execution.state import load_state
 from ..logging_setup import tail_audit
 from ..strategy.momentum import compute_momentum, compute_weights, momentum_snapshot
-from . import refresh
+from . import auth, refresh
 
 TEMPLATE_DIR = Path(__file__).parent / "templates"
 STATIC_DIR = Path(__file__).parent / "static"
@@ -265,8 +266,11 @@ def build_momentum_payload(cfg: AppConfig, result: dict, panel: pd.DataFrame | N
     }
 
 
-def create_app(cfg: AppConfig | None = None) -> FastAPI:
+def create_app(cfg: AppConfig | None = None, *, secrets: dict | None = None) -> FastAPI:
     cfg = cfg or load_config()
+    if secrets is None:
+        # 哈希跟着 --config 走，不按包安装位置找仓库里那份
+        secrets = load_secrets(cfg.path.parent / "secrets.toml")
     app = FastAPI(title="baTrader", docs_url=None, redoc_url=None)
     templates = Jinja2Templates(directory=str(TEMPLATE_DIR))
     templates.env.filters["pct"] = _fmt_pct
@@ -274,6 +278,22 @@ def create_app(cfg: AppConfig | None = None) -> FastAPI:
     templates.env.filters["mult"] = _fmt_mult
     if STATIC_DIR.exists():
         app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+    web_auth = auth.resolve_web_auth(cfg, secrets)
+    if web_auth is not None:
+        guard = auth.LoginGuard(auth.auth_state_path(cfg), web_auth)
+
+        @app.middleware("http")
+        async def require_basic_auth(request: Request, call_next):
+            """scrypt 每次质询要跑几十毫秒，放线程池里，别把事件循环钉住。"""
+            if auth.is_open_path(request.url.path):
+                return await call_next(request)
+            denied = await run_in_threadpool(
+                auth.authorize, web_auth, guard, request.headers.get("authorization")
+            )
+            if denied is not None:
+                return denied
+            return await call_next(request)
 
     def load_result() -> dict:
         return read_json(cfg.data.backtest_dir / "result.json", default={}) or {}
@@ -297,6 +317,14 @@ def create_app(cfg: AppConfig | None = None) -> FastAPI:
 
     @app.post("/api/refresh")
     def api_refresh_start():
+        """默认关闭：看板是只读的，取数与重算归 CLI/cron，避免和交易进程抢同一批 CSV。"""
+        if not cfg.web.allow_fetch:
+            return JSONResponse(
+                {"ok": False, "reason": "web_fetch_disabled",
+                 "hint": "看板只返回已有数据；更新请用 `batrader fetch && batrader backtest`，"
+                         "或在 config/strategy.toml 里把 [web] allow_fetch 置 true"},
+                status_code=403, headers={"Cache-Control": "no-store"},
+            )
         return JSONResponse(refresh.start(cfg), headers={"Cache-Control": "no-store"})
 
     @app.get("/api/refresh")
@@ -389,6 +417,7 @@ def create_app(cfg: AppConfig | None = None) -> FastAPI:
                 "live": live_view,
                 "kill": kill,
                 "heartbeat": heartbeat,
+                "allow_fetch": cfg.web.allow_fetch,
                 "data_last": str(panel.index[-1]) if panel is not None and not panel.empty else None,
                 "nav_lag": nav_lag_bars(cfg, result, panel),
                 "now": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),

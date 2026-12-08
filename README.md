@@ -15,15 +15,17 @@ uv run batrader fetch --only-rest # 只补最新 bar（Vision 日包滞后时刷
 uv run batrader validate          # 完整性校验（网格、缺口、OHLC、时效）
 uv run batrader backtest          # 跑 10bp/20bp 两档回测，落盘 data/backtest/
 uv run batrader signal            # 打印最后一根已收盘 bar 的信号
-uv run batrader serve             # http://127.0.0.1:8770/ 本地看板
+uv run batrader web-passwd        # 生成看板口令哈希（首次 serve 前跑一次）
+uv run batrader serve             # http://127.0.0.1:8770/ 本地看板，需 Basic 登录
 uv run batrader mail --check      # 告警邮箱配置与队列积压（不联网）
 uv run batrader account           # 账户体检（只读，异常发邮件；配了密钥再跑，可进 cron）
 ```
 
 ## 本地看板
 
-`uv run batrader serve`（默认 `http://127.0.0.1:8770/`）是本地看板；除 `/api/refresh`
-外全部只读，布局参考 quantauto 动量页：
+`uv run batrader serve`（默认 `http://127.0.0.1:8770/`）是本地看板。看板**默认只读且需要登录**：
+只返回已落盘的 `result.json` / K 线，不触发服务端取数；除 `/static/` 外每个请求都要过 HTTP Basic。
+布局参考 quantauto 动量页：
 
 - **区间切换**：`1 年 / 3 年 / 5 年 / 全部`，按钮内直接显示该区间收益；切换后指标卡、
   净值图、年度收益同步重算。全部区间使用 bar 级回测指标，子区间用采样净值重算。
@@ -40,23 +42,42 @@ uv run batrader account           # 账户体检（只读，异常发邮件；�
   Binance Vision 日包次日才发布，`fetch` 默认用公共 REST 补最新已收盘 bar；
   只接收 `closeTime < 交易所 serverTime` 的 bar；取不到 `/time` 时丢弃 REST 返回的
   最新一根（必为进行中），不退回本机钟，清单里 `rest_asof` 为 `null`、`clock=drop_last`。
-- **刷新按钮 = 补数 + 重算回测**：净值曲线读的是 `data/backtest/result.json`，只有
-  `batrader backtest` 会写它，所以光刷新页面曲线不会往前走。现在页面顶部会显示
-  `净值落后 N 根 bar`（`meta.nav_lag_bars` = 本地最后一根 K 线 − 净值最后一根），
-  点「刷新」触发 `POST /api/refresh`：`batrader/web/refresh.py` 起一个**独立子进程**
+- **刷新按钮 = 补数 + 重算回测（默认关闭）**：净值曲线读的是 `data/backtest/result.json`，只有
+  `batrader backtest` 会写它，所以光刷新页面曲线不会往前走。页面顶部显示
+  `净值落后 N 根 bar`（`meta.nav_lag_bars` = 本地最后一根 K 线 − 净值最后一根）。
+  默认 `[web] allow_fetch = false`：按钮位置渲染成「只读看板」，`POST /api/refresh` 直接 403
+  （`reason = web_fetch_disabled`），既不读锁也不起子进程——看板被公网访问时不能成为取数入口。
+  置 true 后点「刷新」才会触发 `batrader/web/refresh.py` 起一个**独立子进程**
   跑 `fetch_recent` + `run_and_save`，前端每 900ms 轮询 `GET /api/refresh`，完成后 reload。
   重算不放进 serve 进程，是为了不吃 GIL / 事件循环，不去碰 `paper/live --loop` 那条交易路径；
   `data/state/refresh.json` 做锁（pid 已死或超过 900s 视为卡死可重开），重复点击只会等不会堆进程；
   所有落盘走 tmp + `os.replace`，交易进程永远读不到半截文件；补数失败也照样用现有数据重算，
   旧 `result.json` 不会被坏数据覆盖，结果记进审计 `signal/refresh_done`。
+  保持只读时，更新数据请在服务器上 `batrader fetch && batrader backtest`（或交给 cron）。
 - **年度收益**：右侧年度条，点年份展开该年交易段（入场/出场/标的/持有/收益）。
 - **保留**：当前信号（动量排行条 + 目标仓位）、纸面账户、实盘账户（待确认订单、
   对账漂移）、数据健康与审计流水。
 
+### 登录与锁定
+
+用户名在 `config/strategy.toml` 的 `[web.auth] user`，口令只以 scrypt 哈希存在
+`config/secrets.toml` 的 `[web] password_hash`（该文件已 gitignore，权限 600）。首次启动前跑：
+
+```bash
+uv run batrader web-passwd        # 交互输入两次口令，把打印的整行粘进 config/secrets.toml
+```
+
+没有哈希时 `serve` 直接拒绝启动，本地调试可用 `[web.auth] enabled = false` 关掉认证。
+行为约定：缺凭据 → `401 + WWW-Authenticate`；连续错 `max_failures`（默认 3）次 → 锁定
+`lock_seconds`（默认 3600s），期间即使口令正确也 401，且不再回 `WWW-Authenticate`（免得浏览器反复弹框），
+只给 `Retry-After`。计数写 `data/state/web_auth.json`（0600），所以 `pm2 restart`、误杀进程都清不掉锁定；
+忘记口令时重跑 `web-passwd` 覆盖哈希，删掉该文件即可解锁。用户名不存在同样计数并跑一次 scrypt，
+避免用计时差枚举用户名。scrypt 质询走线程池，不钉事件循环。
+
 数据接口：`GET /api/momentum` 返回 `meta / spans / nav / nav_stress / assets / episodes / signal / data_last`，
 时间戳统一为 UTC 毫秒，前端按区间切片。`signal` 按最新收盘 bar 实时计算，`data_last`
 是本地 K 线最后一根的时间，`meta.nav_lag_bars` 是净值快照的落后根数。
-`POST /api/refresh` 起子进程补数并重算，`GET /api/refresh` 返回锁状态（`running / status / last / bars`）。
+`POST /api/refresh` 起子进程补数并重算（`allow_fetch = true` 时），`GET /api/refresh` 返回锁状态（`running / status / last / bars`）。
 图表库为 vendor 静态文件，`/static/vendor/...`。
 
 非 debug 模式改模板需重启 `serve` 才生效。

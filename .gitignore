@@ -11,6 +11,7 @@ wheels/
 
 # Secrets (user-provided, never commit)
 config/secrets.toml
+/certs/
 
 # Runtime data and logs（仅仓库根目录，勿匹配 src/batrader/data）
 /data/

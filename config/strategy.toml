@@ -52,6 +52,14 @@ data_api_base = "https://data-api.binance.vision"  # 实盘行情公共域（免
 [web]
 host = "127.0.0.1"
 port = 8770
+allow_fetch = false    # 默认只读：页面只返回已落盘数据，不触发服务端补数与重算
+
+[web.auth]
+enabled = true
+user = "admin"
+max_failures = 3       # 连续错 3 次
+lock_seconds = 3600    # 锁定一小时；计数落盘，pm2 重启不清零
+# 口令哈希写 config/secrets.toml 的 [web] password_hash，跑 `batrader web-passwd` 生成
 
 [logging]
 dir = "logs"

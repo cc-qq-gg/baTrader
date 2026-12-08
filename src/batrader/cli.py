@@ -266,6 +266,31 @@ def cmd_resume(args) -> int:
     return 0
 
 
+def cmd_web_passwd(args) -> int:
+    """生成看板口令哈希：口令只走 getpass，绝不进 argv（会留在 shell 历史和 ps 里）。"""
+    import getpass
+
+    from .web import auth
+
+    first = getpass.getpass("看板口令（不会显示，也不会写进日志）: ")
+    if not first:
+        print("口令不能为空", file=sys.stderr)
+        return 1
+    if getpass.getpass("再输入一次确认: ") != first:
+        print("两次输入不一致", file=sys.stderr)
+        return 1
+    user = str(getattr(args, "user", "") or "").strip()
+    if not user:
+        cfg = load_config(args.config)
+        user = cfg.web.auth_user or "admin"
+    stored = auth.hash_password(first)
+    print(auth.render_hash_hint(stored))
+    print(f"用户名 {user}（写在 config/strategy.toml 的 [web.auth] user，这不是秘密）")
+    print("改完重启看板生效；忘记口令时重跑本命令覆盖 password_hash 即可，锁定计数在 "
+          f"{auth.auth_state_path(load_config(args.config)).name} 里，删掉该文件即刻解锁。")
+    return 0
+
+
 def cmd_serve(args) -> int:
     from .web.app import serve
 
@@ -436,6 +461,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     srv = sub.add_parser("serve", help="启动本地看板")
     srv.set_defaults(func=cmd_serve)
+
+    wp = sub.add_parser("web-passwd", help="生成看板口令哈希（口令只走 getpass，不进 argv）")
+    wp.add_argument("--user", default="", help="顺带打印用户名，默认取配置里的 [web.auth] user")
+    wp.set_defaults(func=cmd_web_passwd)
 
     d = sub.add_parser("doctor", help="检查配置/密钥/数据")
     d.set_defaults(func=cmd_doctor)

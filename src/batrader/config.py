@@ -104,6 +104,25 @@ class ExecutionConfig:
 class WebConfig:
     host: str
     port: int
+    allow_fetch: bool = False
+    auth_enabled: bool = True
+    auth_user: str = ""
+    auth_max_failures: int = 3
+    auth_lock_seconds: int = 3600
+    # tls = "auto" 时缺证书会自动自签；"off" 只在回环地址下允许
+    tls: str = "auto"
+    tls_dir: Path | None = None
+    tls_certfile: Path | None = None
+    tls_keyfile: Path | None = None
+    tls_hostnames: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        if self.tls not in ("auto", "off", "manual"):
+            raise ConfigError(f"web.tls 只能是 auto/off/manual，当前 {self.tls}")
+        if self.auth_max_failures < 1:
+            raise ConfigError("web.auth.max_failures 至少为 1")
+        if self.auth_lock_seconds < 1:
+            raise ConfigError("web.auth.lock_seconds 必须为正")
 
 
 @dataclass(frozen=True)
@@ -198,7 +217,20 @@ def load_config(path: str | Path | None = None) -> AppConfig:
             live_max_clock_skew_seconds=float(ex.get("live_max_clock_skew_seconds", 5.0)),
             data_api_base=ex.get("data_api_base", "https://data-api.binance.vision"),
         ),
-        web=WebConfig(host=wb.get("host", "127.0.0.1"), port=int(wb.get("port", 8770))),
+        web=WebConfig(
+            host=wb.get("host", "127.0.0.1"),
+            port=int(wb.get("port", 8770)),
+            allow_fetch=bool(wb.get("allow_fetch", False)),
+            auth_enabled=bool(wb.get("auth", {}).get("enabled", True)),
+            auth_user=str(wb.get("auth", {}).get("user", "") or ""),
+            auth_max_failures=int(wb.get("auth", {}).get("max_failures", 3)),
+            auth_lock_seconds=int(wb.get("auth", {}).get("lock_seconds", 3600)),
+            tls=str(wb.get("tls", "auto")).lower(),
+            tls_dir=root / wb.get("tls_dir", "certs"),
+            tls_certfile=root / wb["tls_certfile"] if wb.get("tls_certfile") else None,
+            tls_keyfile=root / wb["tls_keyfile"] if wb.get("tls_keyfile") else None,
+            tls_hostnames=tuple(wb.get("tls_hostnames", []) or ()),
+        ),
         logging=LoggingConfig(dir=root / lg.get("dir", "logs"), level=lg.get("level", "INFO")),
     )
 

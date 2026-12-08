@@ -206,7 +206,7 @@
       {% if cfg.execution.testnet %}<span class="badge">testnet</span>{% endif %}
       {% if has_result %}
         <span class="badge on">回测 {{ (result.generated_at or '')[:16]|replace('T', ' ') }}</span>
-        {% if nav_lag %}<span class="badge warn" title="本地 K 线比回测净值新 {{ nav_lag }} 根 bar，点「刷新」补数并重算">净值落后 {{ nav_lag }} 根 bar</span>{% endif %}
+        {% if nav_lag %}<span class="badge warn" title="本地 K 线比回测净值新 {{ nav_lag }} 根 bar，{{ '点「刷新」补数并重算' if allow_fetch else '看板只读，请用 batrader fetch && batrader backtest 更新' }}">净值落后 {{ nav_lag }} 根 bar</span>{% endif %}
       {% else %}
         <span class="badge warn">尚无回测结果</span>
       {% endif %}
@@ -229,7 +229,11 @@
       <button data-years="{{ yrs }}"{% if yrs == 0 %} class="on"{% endif %}><span>{{ label }}</span><span class="rv" data-span="{{ yrs }}"></span></button>
       {% endfor %}
     </div>
+    {% if allow_fetch %}
     <button class="refresh" id="refresh" type="button">刷新</button>
+    {% else %}
+    <span class="refresh" aria-disabled="true" title="看板只返回已有数据，不会触发服务端取数。更新数据请在服务器上执行：batrader fetch && batrader backtest（或交给 cron）">只读看板</span>
+    {% endif %}
     <span class="range-note" id="rangeNote">{{ (main.first or '')[:10] }} → {{ (main.last or '')[:10] }}</span>
   </div>
 
@@ -875,26 +879,30 @@
     wrapper.insertAdjacentHTML('beforeend', yearDetail(Number(button.dataset.year)));
   });
 
-  el('refresh').addEventListener('click', async () => {
-    const btn = el('refresh');
-    btn.disabled = true;
-    btn.textContent = '补数并重算中…';
-    const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-    const deadline = Date.now() + 45000;
-    try {
-      await fetch('/api/refresh', { method: 'POST', cache: 'no-store' });
-      for (;;) {
-        await sleep(900);
-        const st = await (await fetch('/api/refresh', { cache: 'no-store' })).json();
-        if (!st.running || Date.now() > deadline) break;
+  const refreshBtn = el('refresh');
+  if (refreshBtn) {
+    // 只读看板没有这个按钮；不加判空，下面的 addEventListener 会抛异常，
+    // 连带后面的 load() 一起不执行，图表就空了。
+    refreshBtn.addEventListener('click', async () => {
+      refreshBtn.disabled = true;
+      refreshBtn.textContent = '补数并重算中…';
+      const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+      const deadline = Date.now() + 45000;
+      try {
+        await fetch('/api/refresh', { method: 'POST', cache: 'no-store' });
+        for (;;) {
+          await sleep(900);
+          const st = await (await fetch('/api/refresh', { cache: 'no-store' })).json();
+          if (!st.running || Date.now() > deadline) break;
+        }
+      } catch (err) {
+        refreshBtn.disabled = false;
+        refreshBtn.textContent = '刷新失败';
+        return;
       }
-    } catch (err) {
-      btn.disabled = false;
-      btn.textContent = '刷新失败';
-      return;
-    }
-    location.reload();
-  });
+      location.reload();
+    });
+  }
 
   load().catch((err) => {
     el('legend').innerHTML = `<span class="neg">行情数据加载失败：${esc(err.message)}</span>`;

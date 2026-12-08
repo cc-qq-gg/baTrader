@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from base64 import b64encode
+from dataclasses import replace
 from datetime import datetime, timezone
 
 import numpy as np
@@ -10,6 +12,7 @@ from fastapi.testclient import TestClient
 from batrader.config import load_config
 from batrader.execution.state import PaperState, save_state
 from batrader.strategy.backtest import run_and_save
+from batrader.web import auth as authmod
 from batrader.web.app import create_app
 
 TOML = """
@@ -41,9 +44,30 @@ mode = "paper"
 host = "127.0.0.1"
 port = 8779
 
+[web.auth]
+user = "admin"
+
 [logging]
 dir = "logs"
 """
+
+PW = "dash-test-口令"
+_HASH = authmod.hash_password(PW)
+_BASIC = "Basic " + b64encode(f"admin:{PW}".encode("utf-8")).decode("ascii")
+
+
+def _client(cfg, *, password=PW, allow_fetch=None):
+    """带凭据的客户端：既有的渲染测试顺便证明「加了认证也不影响页面」。
+
+    allow_fetch 显式给 True 才允许 POST /api/refresh 起子进程——默认关闭是硬要求，
+    需要测刷新路径的用例必须自己打开，避免测试悄悄依赖网络。
+    """
+    if allow_fetch is not None:
+        cfg = replace(cfg, web=replace(cfg.web, allow_fetch=allow_fetch))
+    header = _BASIC if password == PW else "Basic " + b64encode(
+        f"admin:{password}".encode("utf-8")).decode("ascii")
+    return TestClient(create_app(cfg, secrets={"web": {"password_hash": _HASH}}),
+                      headers={"Authorization": header})
 
 
 def _cfg(tmp_path):
@@ -65,8 +89,7 @@ def test_dashboard_renders_with_result(tmp_path):
     cfg = _cfg(tmp_path)
     panel = _panel()
     run_and_save(cfg, panel)
-    app = create_app(cfg)
-    client = TestClient(app)
+    client = _client(cfg)
     resp = client.get("/")
     assert resp.status_code == 200
     body = resp.text
@@ -80,7 +103,7 @@ def test_dashboard_renders_with_result(tmp_path):
 def test_api_momentum_payload(tmp_path):
     cfg = _cfg(tmp_path)
     run_and_save(cfg, _panel())
-    client = TestClient(create_app(cfg))
+    client = _client(cfg)
     resp = client.get("/api/momentum")
     assert resp.headers["cache-control"] == "no-store"
     data = resp.json()
@@ -117,14 +140,14 @@ def test_api_momentum_signal_uses_latest_klines(tmp_path):
         })[COLUMNS]
         atomic_write_csv(df, cfg.data.klines_path(sym))
 
-    data = TestClient(create_app(cfg)).get("/api/momentum").json()
+    data = _client(cfg).get("/api/momentum").json()
     assert data["data_last"] == str(extra_idx[-1])
     assert data["signal"]["bar_time"] == str(extra_idx[-1])
 
 
 def test_static_lightweight_charts_served(tmp_path):
     cfg = _cfg(tmp_path)
-    client = TestClient(create_app(cfg))
+    client = _client(cfg)
     resp = client.get("/static/vendor/lightweight-charts.standalone.production.js")
     assert resp.status_code == 200
     assert "LightweightCharts" in resp.text
@@ -132,8 +155,7 @@ def test_static_lightweight_charts_served(tmp_path):
 
 def test_dashboard_without_result(tmp_path):
     cfg = _cfg(tmp_path)
-    app = create_app(cfg)
-    resp = TestClient(app).get("/")
+    resp = _client(cfg).get("/")
     assert resp.status_code == 200
     assert "尚无回测结果" in resp.text
 
@@ -152,7 +174,7 @@ def test_dashboard_renders_live_state(tmp_path):
     st.last_reconcile = {"pct": 0.3, "blocked": False, "ts": "2024-01-01T00:00:00"}
     save_state(cfg.data.state_dir / "live_state.json", st)
 
-    body = TestClient(create_app(cfg)).get("/").text
+    body = _client(cfg).get("/").text
     assert "实盘账户" in body
     assert "bt1234567890" in body
     assert "待确认订单" in body
@@ -189,7 +211,7 @@ def test_api_momentum_open_episode_has_prices(tmp_path):
     _seed_klines(cfg, panel)
     run_and_save(cfg, panel)
 
-    data = TestClient(create_app(cfg)).get("/api/momentum").json()
+    data = _client(cfg).get("/api/momentum").json()
     opened = [e for e in data["episodes"] if e["open"]]
     assert opened, "趋势面板末根应仍持仓，应留有一个开放交易段"
     ep = opened[-1]
@@ -214,7 +236,7 @@ def test_dashboard_shows_positions_detail(tmp_path):
     st.avg_cost = {"BTCUSDT": float(panel["BTCUSDT"].iloc[-1]) * 0.8}
     save_state(cfg.data.state_dir / "paper_state.json", st)
 
-    body = TestClient(create_app(cfg)).get("/").text
+    body = _client(cfg).get("/").text
     assert "持仓明细" in body
     assert "成本" in body and "现价" in body and "浮动盈亏" in body
     assert "25.00%" in body  # 最新价 / 成本价 - 1
@@ -228,7 +250,7 @@ def test_dashboard_positions_detail_tolerates_missing_cost(tmp_path):
     st.positions = {"BTCUSDT": 0.1}
     save_state(cfg.data.state_dir / "paper_state.json", st)
 
-    body = TestClient(create_app(cfg)).get("/").text
+    body = _client(cfg).get("/").text
     assert "持仓明细" in body
     assert "—" in body, "没有成本价时应显示占位而不是报错"
 
@@ -353,11 +375,11 @@ def test_api_momentum_reports_nav_lag(tmp_path):
     _seed_klines(cfg, panel)
     run_and_save(cfg, panel)
 
-    data = TestClient(create_app(cfg)).get("/api/momentum").json()
+    data = _client(cfg).get("/api/momentum").json()
     assert data["meta"]["nav_lag_bars"] == 0
 
     idx = _append_klines(cfg, panel, extra=2)
-    data = TestClient(create_app(cfg)).get("/api/momentum").json()
+    data = _client(cfg).get("/api/momentum").json()
     assert data["data_last"] == str(idx[-1])
     assert data["meta"]["nav_lag_bars"] == 2, "净值落后于数据的 bar 数要能被前端看到"
 
@@ -367,12 +389,50 @@ def test_dashboard_badge_warns_about_nav_lag(tmp_path):
     panel = _trend_panel()
     _seed_klines(cfg, panel)
     run_and_save(cfg, panel)
-    body = TestClient(create_app(cfg)).get("/").text
+    body = _client(cfg).get("/").text
     assert "净值落后" not in body
 
     _append_klines(cfg, panel, extra=2)
-    body = TestClient(create_app(cfg)).get("/").text
+    body = _client(cfg).get("/").text
     assert "净值落后 2 根 bar" in body
+
+
+def test_dashboard_is_read_only_by_default(tmp_path):
+    """看板默认不触发服务端取数：POST 直接 403，页面上也不该出现会失败的那个按钮。"""
+    cfg = _cfg(tmp_path)
+    run_and_save(cfg, _panel())
+    client = _client(cfg)
+
+    resp = client.post("/api/refresh")
+    assert resp.status_code == 403
+    assert resp.json()["reason"] == "web_fetch_disabled"
+    assert "batrader fetch" in resp.json()["hint"]
+
+    body = client.get("/").text
+    assert 'id="refresh"' not in body, "只读模式不该渲染刷新按钮"
+    assert "点「刷新」" not in body, "提示语不能指挥用户去点一个不存在的按钮"
+    assert "batrader fetch" in body
+
+
+def test_refresh_button_and_post_only_when_allowed(tmp_path, monkeypatch):
+    from batrader.web import refresh
+
+    calls: list[list[str]] = []
+
+    class FakeProc:
+        pid = 707071
+
+        def __init__(self, cmd, **kwargs):
+            calls.append(list(cmd))
+
+    monkeypatch.setattr(refresh.subprocess, "Popen", FakeProc)
+    cfg = _cfg(tmp_path)
+    run_and_save(cfg, _panel())
+    client = _client(cfg, allow_fetch=True)
+
+    assert 'id="refresh"' in client.get("/").text
+    assert client.post("/api/refresh").status_code == 200
+    assert len(calls) == 1, "打开开关后才允许起补数子进程"
 
 
 def test_refresh_api_endpoints(tmp_path, monkeypatch):
@@ -387,7 +447,7 @@ def test_refresh_api_endpoints(tmp_path, monkeypatch):
             pass
 
     monkeypatch.setattr(refresh.subprocess, "Popen", FakeProc)
-    client = TestClient(create_app(cfg))
+    client = _client(cfg, allow_fetch=True)
 
     started = client.post("/api/refresh")
     assert started.status_code == 200
