@@ -216,3 +216,20 @@ def test_fill_journal_has_review_fields(tmp_path):
     assert rec["signal_close"] > 0
     assert rec["target_after"]
     assert rec["slippage_bps"] == pytest.approx(0.0)
+
+
+def test_engine_load_reports_state_recovery(tmp_path):
+    """从备份恢复必须能在审计日志里查到：静默恢复会把「状态可能不是最新」读成正常。"""
+    cfg = _cfg(tmp_path)
+    audit = AuditLog(cfg.logging.dir)
+    engine = PaperEngine(cfg, audit)
+    engine.replay(_panel(60))
+    good = engine.load().last_bar
+
+    engine.state_path.write_text('{"cash": 1, "posi', encoding="utf-8")
+    st = engine.load()
+    assert st.last_bar == good
+
+    recovered = [r for r in _audit_events(tmp_path) if r["event"] == "state_recovered"]
+    assert recovered and recovered[0]["stage"] == "execution"
+    assert "paper_state.json" in recovered[0]["detail"]

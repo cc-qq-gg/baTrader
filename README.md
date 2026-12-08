@@ -262,6 +262,20 @@ uv run batrader live-state            # 查看实盘本地状态 JSON
 - **默认 testnet**：`execution.testnet = true`。主网必须显式 `--mainnet` 且设置
   `BATRADER_ALLOW_MAINNET=1`，否则拒绝启动。
 - **密钥分离**：`config/secrets.toml` 不入库；缺密钥时非 dry-run 直接报配置错误。
+- **单实例独占**：`live`/`paper` 的循环和单步都先抢 `data/state/{kind}.lock`
+  （flock；`kind` = `paper` / `live` / `live-dryrun`，各写各的 state，所以能并存）。
+  抢不到就以**退出码 3** 退出并写明占用者的 pid：pm2 autorestart 与新进程短暂重叠、
+  或 cron 的 `--once` 撞上 `--loop`，最坏是这一轮不交易，而不是双倍下单。
+  用 flock 而不是「锁文件 + pid 探活」：SIGKILL（pm2 delete / OOM）之后内核自动释放，
+  不需要人工删锁；pid 会被复用，探活误判成「还活着」会把实盘永久锁在门外，那种故障更难发现。
+  代价是只在本地文件系统可靠（NFS 上的 flock 语义不可信），跨机器互斥得换外部仲裁。
+- **账户状态读写**：`save_state` 每次用唯一临时名 + `fsync` + 原子 rename + 目录 `fsync`，
+  并留一份同名 `.bak`；`load_state` 遇到截断或非法 JSON 会退回 `.bak`，同时在审计里写
+  `execution/state_recovered`——恢复了却不记录，事后就无从判断账户快照新不新。
+  两份都读不出时抛 `StateCorrupt`、**退出码 4**，绝不返回「没有账户」：
+  那会被实盘读成「照交易所余额重建持仓」，把一次坏盘读成一次满仓。
+  状态文件权限随 `mkstemp` 变成 0600。看板读到坏状态不会整页 500：净值照常画，
+  只在账户卡里把原因摊出来。
 - **只交易最近一根已收盘 bar**：未收盘 bar 丢弃；停机错过多个 bar 时只处理最新一根
   （`live_skip_bars` 审计），不补历史信号。
 - **收盘判定用 drop-last**：交易所一次最多只多返回一根「进行中」的末行，实盘抓取无条件
@@ -319,6 +333,7 @@ src/batrader/
   strategy/momentum.py      动量、排名、滞回状态机
   strategy/backtest.py      回测引擎与指标
   execution/state.py        执行账户状态 + 原子快照 + journal + pending 订单
+  execution/proclock.py     交易进程独占锁（flock）：同类只允许一个进程驱动下单
   execution/broker.py       纸面撮合（费用/滑点/最小成交额）
   execution/engine.py       纸面幂等 step、回放、停机与陈旧数据保护、对账
   execution/exchange.py     ccxt 适配、交易规则取整、幂等下单与成交确认
@@ -342,7 +357,7 @@ tests/                      pytest（信号/回测/校验/解析/页面）
 `fetch`（start/progress/done）、`clean`（merged）、`validate`（result）、
 `signal`（panel_ready/backtest_done/snapshot/bar_decision/**bar_snapshot**）、
 `order`（**submitted**/fill/pending/pending_unresolved/recovered_fill/rejected/skip/unknown）、
-`reconcile`（ok/drift/state_ok/sync）、`execution`（bootstrap/skip/reset/catchup_trim/live_skip_bars）、
+`reconcile`（ok/drift/state_ok/sync）、`execution`（bootstrap/skip/reset/catchup_trim/live_skip_bars/**state_recovered**）、
 `exchange`（client_ready/order_created/order_settled/order_timeout/order_retry/retry/panel_error）、
 `scheduler`（start/tick/stop/error）。
 `bar_snapshot` 每根已处理 bar 都写，含全标的动量、排名、权重、目标与开平阈值，用于盘后复盘。

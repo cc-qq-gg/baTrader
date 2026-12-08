@@ -649,3 +649,21 @@ def test_page_lets_the_browser_revalidate_momentum(tmp_path):
     html = _client(cfg).get("/").text
     line = next(l for l in html.splitlines() if "fetch('api/momentum'" in l)
     assert "no-store" not in line, "这里要允许浏览器带 If-None-Match 回源校验"
+
+
+def test_dashboard_survives_an_unreadable_account_state(tmp_path):
+    """两份 state 都坏时交易进程该停，但看板要继续画净值，并把读不出账户的原因摊在脸上。
+
+    静默显示「尚无账户」更糟：那会被读成账户真的空了。
+    """
+    cfg = _cfg(tmp_path)
+    run_and_save(cfg, _panel())
+    for name in ("paper_state.json", "live_state.json"):
+        path = cfg.data.state_dir / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text('{"cash": 1, "posi', encoding="utf-8")
+        path.with_name(name + ".bak").write_text("{坏", encoding="utf-8")
+
+    page = _client(cfg).get("/").text
+    assert "净值曲线" in page, "账户读不出不能连累净值曲线"
+    assert page.count("都读不出账户状态") == 2, "纸面和实盘各报一条，指明是哪个文件"

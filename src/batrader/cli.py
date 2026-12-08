@@ -14,11 +14,13 @@ import pandas as pd
 
 from .config import ConfigError, has_binance_credentials, load_config, load_secrets
 from .data.pipeline import data_status, fetch_all, fetch_recent, load_panel, validate_all
+from .execution import proclock
 from .execution.engine import PaperEngine
 from .execution.exchange import BinanceExchange, ExchangeError
 from .execution.health import run_account_check
 from .execution.live import LiveEngine
 from .execution.scheduler import run_loop
+from .execution.state import StateCorrupt
 from .logging_setup import AuditLog, setup_app_logger
 from .notify import mail, outbox
 from .strategy.backtest import run_and_save
@@ -130,7 +132,9 @@ def cmd_paper(args) -> int:
         run_loop(engine, audit, poll_seconds=poll, max_iterations=args.iterations)
         return 0
     else:
-        res = engine.step()
+        # 单步也常在 cron 里和 --loop 撞车，同样要在独占锁里跑
+        with proclock.hold_for(engine):
+            res = engine.step()
         if res.skipped:
             print(f"跳过：{res.reason}")
         else:
@@ -204,7 +208,8 @@ def cmd_live(args) -> int:
         run_loop(engine, audit, poll_seconds=poll, max_iterations=args.iterations)
         return 0
 
-    res = engine.step()
+    with proclock.hold_for(engine):
+        res = engine.step()
     if res.skipped:
         print(f"跳过：{res.reason}")
     else:
@@ -512,6 +517,13 @@ def main(argv=None) -> int:
     except ConfigError as exc:
         print(f"配置错误: {exc}", file=sys.stderr)
         return 2
+    except proclock.Busy as exc:
+        # 非 0 退出让 pm2 看得见：它会重试，而重试期间前一个进程大概已经退出
+        print(f"启动被拒: {exc}", file=sys.stderr)
+        return 3
+    except StateCorrupt as exc:
+        print(f"账户状态不可读: {exc}", file=sys.stderr)
+        return 4
     except BrokenPipeError:
         return 0
 

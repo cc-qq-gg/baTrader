@@ -52,6 +52,8 @@ class PaperEngine:
         self.equity_path = Path(cfg.data.state_dir) / "equity.jsonl"
         self.kill_path = Path(cfg.data.state_dir) / "KILL"
         self.heartbeat_path = Path(cfg.data.state_dir) / "heartbeat.json"
+        # 独占锁的粒度：纸面和实盘各写各的 state，只有同类会互相踩
+        self.lock_kind = "paper"
         self.fee_bps = cfg.execution.paper_fee_bps if fee_bps is None else fee_bps
         self.slippage_bps = cfg.execution.paper_slippage_bps if slippage_bps is None else slippage_bps
         self._durable = True
@@ -61,7 +63,11 @@ class PaperEngine:
     # ---------- state ----------
 
     def load(self) -> PaperState | None:
-        return load_state(self.state_path)
+        return load_state(self.state_path, on_recover=self._state_recovered)
+
+    def _state_recovered(self, detail: str) -> None:
+        if self.audit:
+            self.audit.event("execution", "state_recovered", detail=detail)
 
     def save(self, st: PaperState) -> None:
         save_state(self.state_path, st)

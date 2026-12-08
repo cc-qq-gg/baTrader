@@ -322,6 +322,9 @@
     {% if kill %}
       <div class="issue error" style="margin-bottom:8px">KILL 已启用 · {{ kill.reason }} · {{ kill.ts }}</div>
     {% endif %}
+    {% for err in account_errors %}
+      <div class="issue error" style="margin-bottom:8px">{{ err }}</div>
+    {% endfor %}
     {% if paper %}
       <div class="kv">
         <div><div class="k">权益</div><div class="v">{{ paper.equity|num(2) }}</div></div>

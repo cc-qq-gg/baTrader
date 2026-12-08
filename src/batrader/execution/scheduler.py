@@ -1,4 +1,9 @@
-"""轮询式调度器：step 幂等；drop-last 已保证正确性，唤醒只负责缩短边界后的延迟。"""
+"""轮询式调度器：step 幂等；drop-last 已保证正确性，唤醒只负责缩短边界后的延迟。
+
+循环启动前先抢 proclock 的独占锁：pm2 autorestart 与新起的进程短暂重叠是常态，
+那个窗口里两个进程都对着同一个交易所下单，幂等的 step 也救不了（各自读到同一份
+未更新的 last_bar）。拿不到锁就抛 Busy 让进程退出，比双开安全得多。
+"""
 
 from __future__ import annotations
 
@@ -9,6 +14,7 @@ from pathlib import Path
 from ..data.validate import interval_ms
 from ..logging_setup import AuditLog
 from ..notify import hooks
+from . import proclock
 from .engine import PaperEngine
 
 BOUNDARY_OFFSET_SECONDS = 20
@@ -31,38 +37,51 @@ def run_loop(engine: PaperEngine, audit: AuditLog, *, poll_seconds: int = 300,
     heartbeat = Path(getattr(engine, "heartbeat_path", Path(engine.cfg.data.state_dir) / "heartbeat.json"))
     heartbeat.parent.mkdir(parents=True, exist_ok=True)
     interval_seconds = interval_ms(engine.cfg.strategy.interval) / 1000.0
-    audit.event("scheduler", "start", poll_seconds=poll_seconds, mode=engine.cfg.execution.mode)
+
+    try:
+        held = proclock.acquire_for(engine)
+    except proclock.Busy as exc:
+        # 拒绝启动也要留痕，否则当天为什么没交易只能靠猜
+        audit.error("scheduler", f"启动被拒: {exc}")
+        raise
+    audit.event("scheduler", "start", poll_seconds=poll_seconds, mode=engine.cfg.execution.mode,
+                lock=held.path.name, pid=held.pid)
 
     it = 0
-    while max_iterations is None or it < max_iterations:
-        it += 1
-        started = time.time()
-        res = None
-        try:
-            res = engine.step()
-            status = "error" if res.reason and res.reason.startswith(
-                ("stale_data", "stale_live_data", "no_data", "reconcile_drift", "exchange_")
-            ) else "ok"
-            audit.event("scheduler", "tick", **res.to_dict(), elapsed=round(time.time() - started, 3))
-        except Exception as exc:  # 调度器不能因单次异常退出
-            status = "exception"
-            audit.error("scheduler", f"tick 异常: {exc!r}")
-            detail = f"tick 异常: {exc!r}"
-        else:
-            detail = res.reason or ""
-        if status != "ok":
-            # 沉默会被读成「没有信号」：tick 判为异常就要主动报，冷却在 hooks 里按原因去重
-            hooks.alert(
-                engine.cfg, mode=getattr(engine, "notify_mode", engine.cfg.execution.mode),
-                reason=(detail.split(":", 1)[0] if detail else "scheduler_exception"),
-                detail=detail,
+    try:
+        while max_iterations is None or it < max_iterations:
+            it += 1
+            started = time.time()
+            res = None
+            try:
+                res = engine.step()
+                status = "error" if res.reason and res.reason.startswith(
+                    ("stale_data", "stale_live_data", "no_data", "reconcile_drift", "exchange_")
+                ) else "ok"
+                audit.event("scheduler", "tick", **res.to_dict(), elapsed=round(time.time() - started, 3))
+            except Exception as exc:  # 调度器不能因单次异常退出
+                status = "exception"
+                audit.error("scheduler", f"tick 异常: {exc!r}")
+                detail = f"tick 异常: {exc!r}"
+            else:
+                detail = res.reason or ""
+            if status != "ok":
+                # 沉默会被读成「没有信号」：tick 判为异常就要主动报，冷却在 hooks 里按原因去重
+                hooks.alert(
+                    engine.cfg, mode=getattr(engine, "notify_mode", engine.cfg.execution.mode),
+                    reason=(detail.split(":", 1)[0] if detail else "scheduler_exception"),
+                    detail=detail,
+                )
+            heartbeat.write_text(
+                f'{{"ts": "{_now()}", "iteration": {it}, "status": "{status}"}}', encoding="utf-8"
             )
-        heartbeat.write_text(
-            f'{{"ts": "{_now()}", "iteration": {it}, "status": "{status}"}}', encoding="utf-8"
-        )
-        if max_iterations is not None and it >= max_iterations:
-            break
-        time.sleep(next_wake(time.time(), interval_seconds, poll_seconds=poll_seconds))
+            if max_iterations is not None and it >= max_iterations:
+                break
+            time.sleep(next_wake(time.time(), interval_seconds, poll_seconds=poll_seconds))
+    finally:
+        # pm2 stop / Ctrl-C 走的是异常路径：不显式释放的话 traceback 会拽住这帧，
+        # 锁要到解释器回收 fd 才断，重启窗口里就可能被自己的旧锁挡在门外
+        held.release()
 
     audit.event("scheduler", "stop", iterations=it)
     return it

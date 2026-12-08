@@ -23,7 +23,7 @@ from ..config import AppConfig, load_config, load_secrets
 from ..data.pipeline import data_status, load_panel
 from ..data.store import read_json
 from ..data.validate import interval_ms
-from ..execution.state import load_state
+from ..execution.state import PaperState, StateCorrupt, load_state
 from ..logging_setup import tail_audit
 from ..strategy.momentum import compute_momentum, compute_weights, momentum_snapshot
 from . import auth, refresh, tls
@@ -61,6 +61,15 @@ def _validators(paths) -> tuple[str, str | None]:
     modified = (format_datetime(datetime.fromtimestamp(newest, tz=timezone.utc), usegmt=True)
                 if newest else None)
     return f'"{h.hexdigest()[:20]}"', modified
+
+
+def _account_state(path, errors: list) -> PaperState | None:
+    """看板只读：账户状态读不出就把原因摊到页面上，别让整页 500 连净值曲线都看不见。"""
+    try:
+        return load_state(path)
+    except StateCorrupt as exc:
+        errors.append(str(exc))
+        return None
 
 
 def _etag_matches(header: str, etag: str) -> bool:
@@ -461,7 +470,8 @@ def create_app(cfg: AppConfig | None = None, *, secrets: dict | None = None) -> 
             r["bar_pct"] = abs(r.get("momentum") or 0) / max_abs * 100
             r["in_target"] = r.get("symbol") in target
 
-        paper = load_state(cfg.data.state_dir / "paper_state.json")
+        account_errors: list[str] = []
+        paper = _account_state(cfg.data.state_dir / "paper_state.json", account_errors)
         last_prices = {}
         if panel is not None and not panel.empty:
             last = panel.index[-1]
@@ -483,7 +493,7 @@ def create_app(cfg: AppConfig | None = None, *, secrets: dict | None = None) -> 
                 "updated_at": paper.updated_at,
             }
 
-        live = load_state(cfg.data.state_dir / "live_state.json")
+        live = _account_state(cfg.data.state_dir / "live_state.json", account_errors)
         live_view = None
         if live is not None:
             equity = live.equity(last_prices) if last_prices else live.cash
@@ -525,6 +535,7 @@ def create_app(cfg: AppConfig | None = None, *, secrets: dict | None = None) -> 
                 "signal": signal,
                 "paper": paper_view,
                 "live": live_view,
+                "account_errors": account_errors,
                 "kill": kill,
                 "heartbeat": heartbeat,
                 "allow_fetch": cfg.web.allow_fetch,

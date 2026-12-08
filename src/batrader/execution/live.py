@@ -42,6 +42,7 @@ class LiveEngine:
         self.equity_path = Path(cfg.data.state_dir) / f"equity-live{suffix}.jsonl"
         self.heartbeat_path = Path(cfg.data.state_dir) / f"heartbeat-live{suffix}.json"
         self.kill_path = Path(cfg.data.state_dir) / "KILL"
+        self.lock_kind = "live-dryrun" if dry_run else "live"
         self.quote = cfg.execution.quote_currency
         # 邮件前缀：跑 live 命令时即使配置仍写 paper，告警也必须标实盘，否则会被读成纸面账户
         self.notify_mode = "纸面演练" if dry_run else "live"
@@ -55,7 +56,11 @@ class LiveEngine:
     # ---------- state ----------
 
     def load(self) -> PaperState | None:
-        return load_state(self.state_path)
+        return load_state(self.state_path, on_recover=self._state_recovered)
+
+    def _state_recovered(self, detail: str) -> None:
+        # 从 .bak 顶上来意味着这份快照可能落后于最后一次成交，必须留痕才好对账
+        self._audit("execution", "state_recovered", detail=detail)
 
     def save(self, st: PaperState) -> None:
         save_state(self.state_path, st)

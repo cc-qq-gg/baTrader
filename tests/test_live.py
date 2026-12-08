@@ -11,7 +11,7 @@ from batrader.config import load_config
 from batrader.data.store import COLUMNS, atomic_write_csv
 from batrader.execution.live import LiveEngine
 from batrader.execution.state import PaperState, load_state
-from batrader.logging_setup import AuditLog
+from batrader.logging_setup import AuditLog, tail_audit
 
 TOML = """
 [strategy]
@@ -565,3 +565,19 @@ def test_dry_run_journal_and_equity_enriched(tmp_path):
     assert rec["dry_run"] is True
     assert rec["signal_close"] > 0 and rec["target_after"]
     assert (tmp_path / "data" / "state" / "equity-live.dryrun.jsonl").exists()
+
+
+def test_live_load_reports_state_recovery(tmp_path):
+    """实盘状态坏了一份时从 .bak 顶上，但必须在审计日志里留痕：静默恢复读不出「账户可能不是最新」。"""
+    cfg = _cfg(tmp_path)
+    engine = LiveEngine(cfg, exchange=None, audit=AuditLog(cfg.logging.dir), dry_run=True)
+    engine.save(PaperState(cash=500.0, positions={"BTCUSDT": 1.0}, last_bar="2024-01-02"))
+    engine.save(PaperState(cash=600.0, positions={"BTCUSDT": 1.0}, last_bar="2024-01-03"))
+
+    engine.state_path.write_text('{"cash": 600.0, "posi', encoding="utf-8")
+    assert engine.load().last_bar == "2024-01-03"
+
+    rows = tail_audit(cfg.logging.dir, limit=50)
+    recovered = [r for r in rows if r["event"] == "state_recovered"]
+    assert recovered, "恢复了却没记录 = 出事后无从对账"
+    assert "live_state" in recovered[0]["detail"]
