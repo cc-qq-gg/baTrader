@@ -18,6 +18,7 @@ uv run batrader signal            # 打印最后一根已收盘 bar 的信号
 uv run batrader web-passwd        # 生成看板口令哈希（首次 serve 前跑一次）
 uv run batrader web-cert          # 签发/查看看板自签证书（非回环监听时 serve 会自动签）
 uv run batrader serve             # http://127.0.0.1:8770/ 本地看板，需 Basic 登录
+pm2 start ecosystem.config.cjs     # 常驻：一行同时起看板与实盘循环（见「常驻部署」）
 uv run batrader mail --check      # 告警邮箱配置与队列积压（不联网）
 uv run batrader account           # 账户体检（只读，异常发邮件；配了密钥再跑，可进 cron）
 ```
@@ -303,6 +304,42 @@ uv run batrader live-state            # 查看实盘本地状态 JSON
 - **故障降级**：行情/余额失败写审计并跳过；下单异常记 `unknown` 订单，下轮查回，
   绝不盲目重发。账户本身是否健康不靠交易顺带发现，由 `batrader account` 只读体检单独判定并告警。
 
+## 常驻部署（pm2）
+
+```bash
+pm2 start ecosystem.config.cjs          # 一行同时起 batrader-web 与 batrader-live
+pm2 logs batrader-live --lines 50
+pm2 status
+```
+
+两个 app 都跑项目 venv 里的 `batrader`，`--config config/strategy.toml` 写死成项目内相对路径：
+
+| app | 命令 | 关键项 |
+| --- | --- | --- |
+| `batrader-web` | `… serve` | 只读看板（`allow_fetch = false` 时不触发补数与重算） |
+| `batrader-live` | `… live --loop` | `kill_timeout 15s` / `restart_delay 10s` / `min_uptime 30s` / `max_restarts 10` |
+
+- **`interpreter: "none"`**：让 pm2 直接 exec 二进制，不套 shell。套了 shell 之后 SIGINT
+  只送到 bash，python 收不到，调度器的 `finally` 就不跑，独占锁会被留在原地。
+- **`watch: false`（必须关）**：交易循环每轮都写 `data/state/heartbeat-live*.json` 与状态文件，
+  开 watch 等于「每成交一次重启一次自己」，正好在最不该断的时候断。
+- **重启是有上限的退避**：`min_uptime = 30s` 让「起来 3 秒就崩」判为启动失败而不是成功，
+  连续 10 次后停在 `errored` 等人来看；无限秒级重启对交易所只是持续的失败请求。
+  进程本身没人盯的问题仍在「未接」清单里（心跳丢失告警）。
+- **重复执行同一行 = 按配置重载**：实测 pm2 对已存在的 app 走 `restartProcessId`（`↺` +1），
+  不是跳过。重叠窗口里后起的进程拿不到锁，退出码 3 直接认输，所以双开不会发生，
+  但要清楚这条命令会把两个进程都换一遍。
+- **主网确认不进部署文件**：`BATRADER_ALLOW_MAINNET=1` 得人自己带（pm2 的 env 取首次 start
+  时的进程环境，改过要 `pm2 delete` 再起）。二进制路径不同时用 `BATRADER_BIN=/path/to/batrader` 覆盖。
+- 日志分开：`logs/pm2/*.log` 是进程 stdout/stderr，`logs/batrader.log` 与 `logs/audit-*.jsonl`
+  仍是应用写的（`/logs/` 已 gitignore）。开机自启是服务器上的另一步：`pm2 save` + `pm2 startup`。
+
+验收实测（pm2 7.1.2，跑在 /tmp 独立副本、8793 端口、`live --dry-run`，不碰 8770 与真实 data/state）：
+一行起两个 app 均 `online` 且 `watching: disabled`；看板 200 / 17KB / 0.31s；实盘 `iteration`
+递增、锁文件 pid 与 pm2 报的一致。`pm2 restart batrader-live` 后新进程直接接手锁
+（重启窗口 0 次「启动被拒」）；`pm2 stop` 后手工起循环立刻成功——锁文件里还写着旧 pid 也不挡，
+因为锁的真相在内核不在文件。循环在跑时手工再起 → 退出码 3 并指名占用者 pid。
+
 ## 当前边界（L3）
 
 - 数据层仍以 Binance Vision 归档为历史来源；实盘仅用 ccxt 公共行情补齐最近
@@ -323,6 +360,7 @@ uv run batrader live-state            # 查看实盘本地状态 JSON
 ```
 config/strategy.toml        策略/数据/执行/Web 配置
 config/secrets.example.toml 密钥模板（复制为 secrets.toml，已 gitignore）
+ecosystem.config.cjs        pm2 常驻部署：看板 + 实盘循环一行启动
 src/batrader/
   config.py                 配置与密钥加载
   logging_setup.py          滚动日志 + JSONL 审计流水
