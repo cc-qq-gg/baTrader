@@ -31,7 +31,8 @@
 
   .grid{display:grid;gap:12px}
   .card{background:linear-gradient(180deg,var(--panel2),var(--panel));border:1px solid var(--line);
-        border-radius:12px;padding:12px 13px;box-shadow:0 6px 20px rgba(0,0,0,.2)}
+        border-radius:12px;padding:12px 13px;box-shadow:0 6px 20px rgba(0,0,0,.2);
+        min-width:0}
   .card h2{font-size:11.5px;letter-spacing:.12em;text-transform:uppercase;color:var(--muted);margin:0 0 10px;font-weight:600}
   .pos{color:var(--green)} .neg{color:var(--red)} .teal{color:var(--teal)} .amber{color:var(--amber)}
   .muted{color:var(--muted)} .small{font-size:12px} .tiny{font-size:11px}
@@ -49,6 +50,14 @@
 
   table{width:100%;border-collapse:collapse;font-size:12px}
   th,td{padding:6px 7px;border-bottom:1px solid #1b2434;text-align:right;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+  /* 表格里宁可横向滚动也不拆 token：anywhere 会把「BTCUSDT」「30.52%」、时间戳拦腰截断 */
+  .tablewrap table th,.tablewrap table td{white-space:nowrap;overflow-wrap:normal}
+  /* 时间戳太长，窄屏允许在日期/时间之间的空格处折成两行，但不许拆进 token 内部 */
+  .tablewrap td.dtime{white-space:normal;overflow-wrap:normal}
+  .tablewrap td.dtime span{white-space:nowrap}
+  .pill{white-space:nowrap}
+  /* 窄屏收 2px 内边距，正好让 5 列的健康表放得下，不裁掉状态列 */
+  @media(max-width:759px){.tablewrap table th,.tablewrap table td{padding:6px 5px}}
   th:first-child,td:first-child{text-align:left}
   th{font-size:10.5px;color:var(--dim);font-weight:600;text-transform:uppercase;letter-spacing:.05em}
   tbody tr:hover{background:#131c2a}
@@ -82,7 +91,7 @@
   @media(min-width:520px){.cards{grid-template-columns:repeat(3,minmax(0,1fr))}}
 
   /* 主区：移动端单列（图在前、年度在后） */
-  .mom{display:grid;grid-template-columns:1fr;gap:12px;margin-bottom:12px;align-items:start}
+  .mom{display:grid;grid-template-columns:minmax(0,1fr);gap:12px;margin-bottom:12px;align-items:start}
   .chart-card{padding:10px 10px 4px;position:relative}
   .chart-head{display:flex;flex-direction:column;gap:6px;margin-bottom:6px}
   .ch-head-row{display:flex;align-items:baseline;gap:8px;flex-wrap:wrap}
@@ -122,6 +131,13 @@
   .yr-meta{grid-area:m;color:var(--dim);font-size:10px}
   .ydetail{padding:2px 2px 8px}
   .ydetail table{font-size:11px}
+  /* 窄屏列宽只够拆日期，数值和 pill 一律不折行：全局的 overflow-wrap:anywhere 会把
+     「30.52」和「%」、「BTCUSD」和「T」拆成两行。时间列保留 normal，让它在空格处换行。 */
+  .ydetail th,.ydetail td{padding:6px 4px;white-space:nowrap;overflow-wrap:normal}
+  .ydetail th:nth-child(1),.ydetail td:nth-child(1),
+  .ydetail th:nth-child(2),.ydetail td:nth-child(2),
+  .ydetail th:nth-child(5),.ydetail td:nth-child(5){white-space:normal}
+  .nowrap{white-space:nowrap}
   .ydetail .empty{color:var(--dim);font-size:11.5px}
   .subhead{margin-top:10px;font-size:11px;color:var(--dim);letter-spacing:.04em}
   .openbox{margin-top:10px;border:1px solid #1b2434;border-radius:9px;background:#0e1521;padding:8px 9px}
@@ -150,7 +166,7 @@
   .kv .k{font-size:10.5px;color:var(--dim);letter-spacing:.04em}
   .kv .v{font-size:14px;font-weight:600;margin-top:2px}
 
-  #bottomGrid{grid-template-columns:1fr}
+  #bottomGrid{grid-template-columns:minmax(0,1fr)}
 
   /* 桌面：≥760px 切双列与更大图表 */
   @media(min-width:760px){
@@ -181,12 +197,12 @@
     .yr-row{grid-template-columns:44px minmax(0,1fr) 74px;padding:5px 4px}
     .yr-v{font-size:13px}
     .yr-meta{font-size:10.5px}
-    .ydetail{padding:2px 4px 8px 52px}
+    .ydetail{padding:2px 4px 8px 20px}
     .ydetail table{font-size:12px}
     .momrow{grid-template-columns:26px 92px minmax(0,1fr) 66px 54px;gap:10px;padding:6px 8px}
     .kv{grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:10px}
     .kv .v{font-size:15px}
-    #bottomGrid{grid-template-columns:1fr 1fr}
+    #bottomGrid{grid-template-columns:repeat(2,minmax(0,1fr))}
     footer{margin-top:26px;font-size:12px}
   }
 </style>
@@ -450,8 +466,8 @@
             <tr>
               <td><span class="pill sym">{{ s.symbol }}</span></td>
               <td>{{ s.rows if s.rows is not none else '—' }}</td>
-              <td class="mono tiny">{{ (s.first or '—')[:16] }}</td>
-              <td class="mono tiny">{{ (s.last or '—')[:16] }}</td>
+              <td class="mono tiny dtime">{% set f = (s.first or '—')[:16] %}<span>{{ f[:10] }}</span>{% if f[11:] %} <span>{{ f[11:] }}</span>{% endif %}</td>
+              <td class="mono tiny dtime">{% set l = (s.last or '—')[:16] %}<span>{{ l[:10] }}</span>{% if l[11:] %} <span>{{ l[11:] }}</span>{% endif %}</td>
               <td>
                 {% if v.ok %}<span class="badge on">OK</span>
                 {% elif v.issues %}<span class="badge err">异常</span>
@@ -720,11 +736,11 @@
       <td class="mono">${e.open ? '<span class="pill cash">持仓中</span>' : hm(e.exit_ms)}</td>
       <td><span class="pill sym">${esc(e.symbol)}</span></td>
       <td>${e.days ?? '—'}</td>
-      <td class="${sign(e.return)}">${e.open ? '浮盈 ' : ''}${fmtPct(e.return)}${e.open && e.mark_time ? `<span class="tiny muted"> · 至 ${esc((e.mark_time || '').slice(0, 10))}</span>` : ''}</td>
+      <td class="${sign(e.return)}"><span class="nowrap">${e.open ? '浮盈 ' : ''}${fmtPct(e.return)}</span>${e.open && e.mark_time ? `<span class="tiny muted"> · 至 ${esc((e.mark_time || '').slice(0, 10))}</span>` : ''}</td>
     </tr>`).join('');
-    return `<div class="ydetail"><table>
+    return `<div class="ydetail"><div class="tablewrap"><table>
       <thead><tr><th>入场</th><th>出场</th><th>标的</th><th>天</th><th>收益</th></tr></thead>
-      <tbody>${body}</tbody></table></div>`;
+      <tbody>${body}</tbody></table></div></div>`;
   }
 
   function ensureChart() {
