@@ -523,7 +523,8 @@
   };
   const sign = (v) => v > 0 ? 'pos' : (v < 0 ? 'neg' : '');
   const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-  const day = (ms) => new Date(ms).toISOString().slice(0, 10);
+  const day = (ms) => ms ? new Date(ms).toISOString().slice(0, 10) : '—';
+  const hm = (ms) => ms ? new Date(ms).toISOString().slice(5, 16).replace('T', ' ') : '—';
   const stamp = (s) => s ? String(s).slice(0, 16).replace('T', ' ') : '—';
 
   const S = { data: null, years: 0, chart: null, pane1: null, series: [], dd: null, ddPoints: [], hidden: new Set(), range: null };
@@ -657,7 +658,7 @@
       const pxText = `${ep === null || ep === undefined ? '—' : ep.toFixed(2)} → ${px === null || px === undefined ? '—' : px.toFixed(2)}`;
       return `<div class="open-row">
         <span class="pill sym">${esc(e.symbol)}</span>
-        <span class="tiny muted">${esc((e.entry || '').slice(0, 10))} 入场 · <span class="mono">${pxText}</span></span>
+        <span class="tiny muted">${day(e.entry_ms)} 入场 · <span class="mono">${pxText}</span></span>
         <span class="v ${sign(pct)}">浮盈 ${fmtPct(pct)}</span>
       </div>`;
     }).join('');
@@ -712,8 +713,8 @@
     });
     if (!eps.length) return '<div class="ydetail"><div class="empty">该年没有交易段</div></div>';
     const body = eps.map((e) => `<tr>
-      <td class="mono">${esc((e.entry || '').slice(5, 16))}</td>
-      <td class="mono">${e.open ? '<span class="pill cash">持仓中</span>' : esc((e.exit || '').slice(5, 16))}</td>
+      <td class="mono">${hm(e.entry_ms)}</td>
+      <td class="mono">${e.open ? '<span class="pill cash">持仓中</span>' : hm(e.exit_ms)}</td>
       <td><span class="pill sym">${esc(e.symbol)}</span></td>
       <td>${e.days ?? '—'}</td>
       <td class="${sign(e.return)}">${e.open ? '浮盈 ' : ''}${fmtPct(e.return)}${e.open && e.mark_time ? `<span class="tiny muted"> · 至 ${esc((e.mark_time || '').slice(0, 10))}</span>` : ''}</td>

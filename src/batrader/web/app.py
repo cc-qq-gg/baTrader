@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import math
 from datetime import datetime, timezone
 from pathlib import Path
@@ -13,6 +14,8 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from jinja2 import Undefined
 from starlette.concurrency import run_in_threadpool
+from starlette.middleware.gzip import GZipMiddleware
+from starlette.responses import Response
 
 from ..config import AppConfig, load_config, load_secrets
 from ..data.pipeline import data_status, load_panel
@@ -25,6 +28,30 @@ from . import auth, refresh, tls
 
 TEMPLATE_DIR = Path(__file__).parent / "templates"
 STATIC_DIR = Path(__file__).parent / "static"
+
+AUDIT_LIMIT_MAX = 500
+# 低于这个长度不值得压：gzip 头就占几十字节，小响应压了反而变大
+GZIP_MIN_BYTES = 2048
+
+
+def _version_key(paths) -> str:
+    """把数据文件的 stat 指纹当 ETag：只 stat 不读内容，500KB 净值没变就不用重新序列化。"""
+    h = hashlib.sha1()
+    for raw in paths:
+        path = Path(raw)
+        try:
+            st = path.stat()
+        except OSError:
+            h.update(f"{path.name}:missing".encode())
+            continue
+        h.update(f"{path.name}:{st.st_mtime_ns}:{st.st_size}".encode())
+    return f'W/"{h.hexdigest()[:20]}"'
+
+
+def _etag_matches(header: str, etag: str) -> bool:
+    """弱比较：W/ 前缀不参与比较，浏览器会原样回送。"""
+    want = etag.removeprefix("W/")
+    return any(item.strip().removeprefix("W/") == want for item in header.split(","))
 
 
 def _fmt_pct(v, digits: int = 1) -> str:
@@ -204,8 +231,6 @@ def build_momentum_payload(cfg: AppConfig, result: dict, panel: pd.DataFrame | N
         episodes.append(
             {
                 "symbol": symbol,
-                "entry": e.get("entry_time"),
-                "exit": e.get("exit_time"),
                 "entry_ms": _to_ms(e.get("entry_time")),
                 "exit_ms": _to_ms(e.get("exit_time")) if e.get("exit_time") else None,
                 "days": e.get("days"),
@@ -266,18 +291,31 @@ def build_momentum_payload(cfg: AppConfig, result: dict, panel: pd.DataFrame | N
     }
 
 
+class _RevalidatingStatic(StaticFiles):
+    """starlette 1.10 的 StaticFiles 去掉了 headers 参数。它自己已经会 ETag→304，
+    缺的是 Cache-Control：没有它浏览器只能按 Last-Modified 猜新鲜度。
+    显式 no-cache + 304，把 196KB 图表库的重复下载变成一次空包往返。"""
+
+    def file_response(self, *args, **kwargs) -> Response:
+        response = super().file_response(*args, **kwargs)
+        response.headers.setdefault("Cache-Control", "no-cache")
+        return response
+
+
 def create_app(cfg: AppConfig | None = None, *, secrets: dict | None = None) -> FastAPI:
     cfg = cfg or load_config()
     if secrets is None:
         # 哈希跟着 --config 走，不按包安装位置找仓库里那份
         secrets = load_secrets(cfg.path.parent / "secrets.toml")
     app = FastAPI(title="baTrader", docs_url=None, redoc_url=None)
+    # 加在认证中间件之前 → 认证成为外层，未通过的请求连压缩都不用做
+    app.add_middleware(GZipMiddleware, minimum_size=GZIP_MIN_BYTES)
     templates = Jinja2Templates(directory=str(TEMPLATE_DIR))
     templates.env.filters["pct"] = _fmt_pct
     templates.env.filters["num"] = _fmt_num
     templates.env.filters["mult"] = _fmt_mult
     if STATIC_DIR.exists():
-        app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+        app.mount("/static", _RevalidatingStatic(directory=str(STATIC_DIR)), name="static")
 
     web_auth = auth.resolve_web_auth(cfg, secrets)
     if web_auth is not None:
@@ -298,22 +336,36 @@ def create_app(cfg: AppConfig | None = None, *, secrets: dict | None = None) -> 
     def load_result() -> dict:
         return read_json(cfg.data.backtest_dir / "result.json", default={}) or {}
 
+    def cached_json(request: Request, paths, build):
+        """指纹没变就 304 短路——省掉的是整段读文件 + 序列化，不只是下行字节。"""
+        etag = _version_key(paths)
+        if _etag_matches(request.headers.get("if-none-match", ""), etag):
+            return Response(status_code=304, headers={"ETag": etag, "Cache-Control": "no-cache"})
+        return JSONResponse(build(), headers={"ETag": etag, "Cache-Control": "no-cache"})
+
     @app.get("/api/health")
     def health():
         return {"ok": True, "mode": cfg.execution.mode, "strategy": cfg.strategy.name}
 
     @app.get("/api/result")
-    def api_result():
-        return JSONResponse(load_result())
+    def api_result(request: Request):
+        result_path = cfg.data.backtest_dir / "result.json"
+        return cached_json(request, [result_path], load_result)
 
     @app.get("/api/momentum")
-    def api_momentum():
-        payload = build_momentum_payload(cfg, load_result())
-        return JSONResponse(payload, headers={"Cache-Control": "no-store"})
+    def api_momentum(request: Request):
+        paths = [cfg.path, cfg.data.backtest_dir / "result.json"]
+        paths.extend(cfg.data.klines_path(sym) for sym in cfg.strategy.universe)
+
+        def build():
+            return build_momentum_payload(cfg, load_result())
+
+        return cached_json(request, paths, build)
 
     @app.get("/api/audit")
     def api_audit(limit: int = 100):
-        return {"events": tail_audit(cfg.logging.dir, limit=limit)}
+        # 上限必须夹住：tail_audit 把整个目录解析完才切片，limit=0 会返回全量
+        return {"events": tail_audit(cfg.logging.dir, limit=max(1, min(limit, AUDIT_LIMIT_MAX)))}
 
     @app.post("/api/refresh")
     def api_refresh_start():

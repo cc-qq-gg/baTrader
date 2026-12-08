@@ -95,8 +95,19 @@ macOS/iOS 在「钥匙串访问」里设为始终信任，Android 在安全设�
 数据接口：`GET /api/momentum` 返回 `meta / spans / nav / nav_stress / assets / episodes / signal / data_last`，
 时间戳统一为 UTC 毫秒，前端按区间切片。`signal` 按最新收盘 bar 实时计算，`data_last`
 是本地 K 线最后一根的时间，`meta.nav_lag_bars` 是净值快照的落后根数。
+交易段只带 `entry_ms / exit_ms`（不再重复一份 ISO 字符串），显示用的 `12-31 16:00` 由前端格式化。
 `POST /api/refresh` 起子进程补数并重算（`allow_fetch = true` 时），`GET /api/refresh` 返回锁状态（`running / status / last / bars`）。
 图表库为 vendor 静态文件，`/static/vendor/...`。
+
+传输体积（实测 4 币种、1600 根净值、422 段交易）：
+
+- **gzip**：`/api/momentum` 507,077 B → 117,280 B（4.3×），首页 33KB → 12KB，图表库 196,203 B → 61,553 B。
+  小于 2KB 的响应不压（`/api/health`），压完反而更大。
+- **ETag + 304**：`/api/momentum`、`/api/result` 按 `配置 + result.json + 各标的 K 线` 的 `mtime_ns:size`
+  出指纹，命中就在校验阶段短路——472ms / 507KB 变成 **58ms / 0 字节**（剩下的 58ms 是 scrypt 认证）。
+  `Cache-Control: no-cache` 是"必须回源校验"而不是"不许复用"，所以数据一动就失效，不会看到旧曲线；
+  首页仍 `no-store`（页面带挂钟时间，缓存了会显示假新鲜）。
+- `GET /api/audit?limit=` 夹在 `[1, 500]`：`tail_audit` 要解析整个目录才切片，`limit=0` 原本等于全量倒出。
 
 非 debug 模式改模板需重启 `serve` 才生效。
 

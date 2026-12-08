@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from base64 import b64encode
 from dataclasses import replace
 from datetime import datetime, timezone
@@ -105,7 +106,7 @@ def test_api_momentum_payload(tmp_path):
     run_and_save(cfg, _panel())
     client = _client(cfg)
     resp = client.get("/api/momentum")
-    assert resp.headers["cache-control"] == "no-store"
+    assert resp.headers["cache-control"] == "no-cache", "要能回源校验，no-store 会让 gzip 白做"
     data = resp.json()
     assert data["nav"], "应返回净值点位"
     assert data["nav"][0]["t"] > 1_000_000_000_000, "时间戳应为毫秒"
@@ -215,7 +216,7 @@ def test_api_momentum_open_episode_has_prices(tmp_path):
     opened = [e for e in data["episodes"] if e["open"]]
     assert opened, "趋势面板末根应仍持仓，应留有一个开放交易段"
     ep = opened[-1]
-    entry_px = float(panel["BTCUSDT"].loc[pd.Timestamp(ep["entry"])])
+    entry_px = float(panel["BTCUSDT"].loc[pd.to_datetime(ep["entry_ms"], unit="ms")])
     mark_px = float(panel["BTCUSDT"].iloc[-1])
     assert ep["entry_price"] == pytest.approx(entry_px, rel=1e-9)
     assert ep["mark_price"] == pytest.approx(mark_px, rel=1e-9)
@@ -455,3 +456,108 @@ def test_refresh_api_endpoints(tmp_path, monkeypatch):
 
     st = client.get("/api/refresh").json()
     assert st["status"] == "running" and st["pid"] == 707070
+
+
+# ---------- 传输体积：gzip + ETag 复用，别把 500KB 净值天天重发 ----------
+
+def test_momentum_is_gzipped_when_accepted(tmp_path):
+    cfg = _cfg(tmp_path)
+    run_and_save(cfg, _panel())
+    client = _client(cfg)
+    plain = client.get("/api/momentum", headers={"Accept-Encoding": "identity"})
+    packed = client.get("/api/momentum", headers={"Accept-Encoding": "gzip"})
+    assert packed.headers["content-encoding"] == "gzip"
+    assert int(packed.headers["content-length"]) < len(plain.content)
+    assert packed.json() == plain.json(), "解压后必须逐字段等价，压缩不能改数据"
+
+
+def test_small_payloads_are_left_alone(tmp_path):
+    """几十个字节的响应压了反而多花 CPU。"""
+    cfg = _cfg(tmp_path)
+    run_and_save(cfg, _panel())
+    resp = _client(cfg).get("/api/health", headers={"Accept-Encoding": "gzip"})
+    assert "content-encoding" not in resp.headers
+
+
+def test_momentum_revalidates_with_etag(tmp_path):
+    cfg = _cfg(tmp_path)
+    run_and_save(cfg, _panel())
+    client = _client(cfg)
+    first = client.get("/api/momentum", headers={"Accept-Encoding": "gzip"})
+    assert first.headers["cache-control"] == "no-cache", "必须回源校验，但不该禁止复用"
+    etag = first.headers["etag"]
+    again = client.get("/api/momentum", headers={"If-None-Match": etag})
+    assert again.status_code == 304
+    assert again.content == b""
+    assert again.headers["etag"] == etag
+
+
+def test_etag_follows_new_klines(tmp_path):
+    """只 fetch 不重算时信号也会变：K 线必须进版本键。"""
+    cfg = _cfg(tmp_path)
+    panel = _panel()
+    run_and_save(cfg, panel)
+    client = _client(cfg)
+    before = client.get("/api/momentum").headers["etag"]
+    _append_klines(cfg, panel, extra=3)
+    after = client.get("/api/momentum")
+    assert after.headers["etag"] != before
+    assert after.status_code == 200
+
+
+def test_result_endpoint_revalidates_too(tmp_path):
+    cfg = _cfg(tmp_path)
+    run_and_save(cfg, _panel())
+    client = _client(cfg)
+    etag = client.get("/api/result").headers["etag"]
+    assert client.get("/api/result", headers={"If-None-Match": etag}).status_code == 304
+
+
+def test_page_stays_uncachable(tmp_path):
+    """首页带「计算于 …」的挂钟时间，缓存了会显示假新鲜，只走 gzip。"""
+    cfg = _cfg(tmp_path)
+    run_and_save(cfg, _panel())
+    resp = _client(cfg).get("/")
+    assert resp.headers["cache-control"] == "no-store"
+    assert "etag" not in resp.headers
+
+
+def test_episodes_carry_only_ms_timestamps(tmp_path):
+    """entry/exit 的 ISO 串和 entry_ms/exit_ms 是同一件事，留一个，格式化交给前端。"""
+    cfg = _cfg(tmp_path)
+    run_and_save(cfg, _panel())
+    data = _client(cfg).get("/api/momentum").json()
+    assert data["episodes"], "样本里应有交易段"
+    for e in data["episodes"]:
+        assert "entry" not in e and "exit" not in e
+        assert isinstance(e["entry_ms"], int)
+        assert e["exit_ms"] is None or isinstance(e["exit_ms"], int)
+
+
+def test_audit_limit_is_clamped(tmp_path):
+    """limit=100000 会把整段审计流水塞进响应；limit=0 更是全量倒出。"""
+    cfg = _cfg(tmp_path)
+    run_and_save(cfg, _panel())
+    cfg.logging.dir.mkdir(parents=True, exist_ok=True)
+    lines = [json.dumps({"ts": f"2026-12-08T00:{i % 60:02d}:00", "stage": "probe", "event": f"e{i}"})
+             for i in range(600)]
+    (cfg.logging.dir / "audit-20261208.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    client = _client(cfg)
+    assert len(client.get("/api/audit?limit=100000").json()["events"]) == 500
+    assert len(client.get("/api/audit?limit=0").json()["events"]) == 1, "0 要落到下限，不能全量倒出"
+    assert len(client.get("/api/audit?limit=-5").json()["events"]) == 1
+    assert len(client.get("/api/audit?limit=5").json()["events"]) == 5
+
+
+def test_static_assets_revalidate_instead_of_refill(tmp_path):
+    """196KB 的图表库没必要每次全量重发，但内容换了必须立刻生效，所以用 no-cache 而不是长 max-age。"""
+    cfg = _cfg(tmp_path)
+    client = _client(cfg)
+    first = client.get("/static/vendor/lightweight-charts.standalone.production.js")
+    assert first.status_code == 200
+    assert first.headers["cache-control"] == "no-cache"
+    again = client.get("/static/vendor/lightweight-charts.standalone.production.js",
+                       headers={"If-None-Match": first.headers["etag"]})
+    assert again.status_code == 304
+
