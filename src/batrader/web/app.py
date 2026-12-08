@@ -21,7 +21,7 @@ from ..data.validate import interval_ms
 from ..execution.state import load_state
 from ..logging_setup import tail_audit
 from ..strategy.momentum import compute_momentum, compute_weights, momentum_snapshot
-from . import auth, refresh
+from . import auth, refresh, tls
 
 TEMPLATE_DIR = Path(__file__).parent / "templates"
 STATIC_DIR = Path(__file__).parent / "static"
@@ -428,9 +428,13 @@ def create_app(cfg: AppConfig | None = None, *, secrets: dict | None = None) -> 
     return app
 
 
-def serve(cfg: AppConfig | None = None) -> None:
+def serve(cfg: AppConfig | None = None, *, logger=None) -> None:
     import uvicorn
 
     cfg = cfg or load_config()
+    tls_kwargs = tls.uvicorn_kwargs(cfg)   # 明文绑公网地址这类组合在这里就拒绝启动
+    scheme = "https" if tls_kwargs else "http"
+    if logger is not None:
+        logger.info("web 启动 %s://%s:%s", scheme, cfg.web.host, cfg.web.port)
     app = create_app(cfg)
-    uvicorn.run(app, host=cfg.web.host, port=cfg.web.port, log_level="info")
+    uvicorn.run(app, host=cfg.web.host, port=cfg.web.port, log_level="info", **tls_kwargs)

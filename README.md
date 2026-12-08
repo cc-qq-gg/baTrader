@@ -16,6 +16,7 @@ uv run batrader validate          # 完整性校验（网格、缺口、OHLC、�
 uv run batrader backtest          # 跑 10bp/20bp 两档回测，落盘 data/backtest/
 uv run batrader signal            # 打印最后一根已收盘 bar 的信号
 uv run batrader web-passwd        # 生成看板口令哈希（首次 serve 前跑一次）
+uv run batrader web-cert          # 签发/查看看板自签证书（非回环监听时 serve 会自动签）
 uv run batrader serve             # http://127.0.0.1:8770/ 本地看板，需 Basic 登录
 uv run batrader mail --check      # 告警邮箱配置与队列积压（不联网）
 uv run batrader account           # 账户体检（只读，异常发邮件；配了密钥再跑，可进 cron）
@@ -73,6 +74,23 @@ uv run batrader web-passwd        # 交互输入两次口令，把打印的整�
 只给 `Retry-After`。计数写 `data/state/web_auth.json`（0600），所以 `pm2 restart`、误杀进程都清不掉锁定；
 忘记口令时重跑 `web-passwd` 覆盖哈希，删掉该文件即可解锁。用户名不存在同样计数并跑一次 scrypt，
 避免用计时差枚举用户名。scrypt 质询走线程池，不钉事件循环。
+
+### HTTPS 与证书信任
+
+`[web] tls` 三档（`batrader web-cert` 签发/查看，只打印路径、到期与 SAN，绝不打印私钥）：
+
+- `auto`（默认）：**非回环监听**时启用 HTTPS，证书缺失或剩余有效期不足 30 天自动补签
+  （ECDSA P-256、SHA-256、有效期 ≤825 天，SAN = 配置域名 + 绑定地址 + `localhost` + 回环 + 主机名）。
+  只监听 `127.0.0.1` 时保持 `http://`——回环流量不出网卡，自签只会换来浏览器一次告警。
+- `off`：只在回环监听时被接受；`host = "0.0.0.0"`/局域网 IP 配 `off` 直接拒绝启动，
+  免得 Basic 口令和整页数据裸奔上网。
+- `manual`：证书由外部（真 CA 或反向代理）提供，`tls_certfile` / `tls_keyfile` 必须已存在，
+  这里只校验不代签。
+
+服务器上用 IP/域名访问前，把它写进 `[web] tls_hostnames = ["bt.example.com"]` 再重启（或 `web-cert --force` 重签），
+否则浏览器报域名不匹配。首次访问需要信任自签证书：把 `certs/cert.pem` 拷到设备，
+macOS/iOS 在「钥匙串访问」里设为始终信任，Android 在安全设置里安装 CA 证书。
+`certs/` 已在 `.gitignore` 里，私钥落盘权限 0600。
 
 数据接口：`GET /api/momentum` 返回 `meta / spans / nav / nav_stress / assets / episodes / signal / data_last`，
 时间戳统一为 UTC 毫秒，前端按区间切片。`signal` 按最新收盘 bar 实时计算，`data_last`

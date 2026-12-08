@@ -53,6 +53,11 @@ data_api_base = "https://data-api.binance.vision"  # 实盘行情公共域（免
 host = "127.0.0.1"
 port = 8770
 allow_fetch = false    # 默认只读：页面只返回已落盘数据，不触发服务端补数与重算
+tls = "auto"           # auto=非回环监听时自动自签并走 HTTPS（只绑 127.0.0.1 仍是 http）
+                       # off=只允许回环明文（绑 0.0.0.0 直接拒绝启动）；manual=用外部证书，不代签
+tls_dir = "certs"      # 自签证书目录（已 gitignore，私钥 0600）
+# 用服务器 IP/域名访问时，把这个名字签进 SAN，否则浏览器报域名不匹配
+tls_hostnames = []
 
 [web.auth]
 enabled = true

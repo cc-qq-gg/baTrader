@@ -291,12 +291,25 @@ def cmd_web_passwd(args) -> int:
     return 0
 
 
+def cmd_web_cert(args) -> int:
+    """签发/查看看板自签证书：只报路径与指纹，私钥内容绝不打印。"""
+    from .web import tls
+
+    cfg = load_config(args.config)
+    if cfg.web.tls == "off":
+        print('提示：[web] tls = "off"，serve 不会用证书。要启用 HTTPS 把它改成 auto。')
+    cert_path, _ = tls.ensure_signed(cfg, force=bool(getattr(args, "force", False)))
+    print(tls.describe(cfg))
+    print(f"  信任      把 {cert_path.name} 拷到设备上，macOS/iOS 在「钥匙串访问」里设为始终信任；"
+          "Android 在安全设置里安装 CA 证书")
+    return 0
+
+
 def cmd_serve(args) -> int:
     from .web.app import serve
 
     cfg, logger, _ = _ctx(args)
-    logger.info("web 启动 http://%s:%s", cfg.web.host, cfg.web.port)
-    serve(cfg)
+    serve(cfg, logger=logger)   # 协议由 serve 按实际是否启用 TLS 打印
     return 0
 
 
@@ -465,6 +478,10 @@ def build_parser() -> argparse.ArgumentParser:
     wp = sub.add_parser("web-passwd", help="生成看板口令哈希（口令只走 getpass，不进 argv）")
     wp.add_argument("--user", default="", help="顺带打印用户名，默认取配置里的 [web.auth] user")
     wp.set_defaults(func=cmd_web_passwd)
+
+    wc = sub.add_parser("web-cert", help="签发/查看看板自签 TLS 证书（只打印路径与指纹）")
+    wc.add_argument("--force", action="store_true", help="即使证书还有效也重签")
+    wc.set_defaults(func=cmd_web_cert)
 
     d = sub.add_parser("doctor", help="检查配置/密钥/数据")
     d.set_defaults(func=cmd_doctor)
