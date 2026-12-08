@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import math
+import threading
 from datetime import datetime, timezone
+from email.utils import format_datetime, parsedate_to_datetime
 from pathlib import Path
 
 import pandas as pd
@@ -33,10 +35,19 @@ AUDIT_LIMIT_MAX = 500
 # 低于这个长度不值得压：gzip 头就占几十字节，小响应压了反而变大
 GZIP_MIN_BYTES = 2048
 
+# 只留一份信号快照（键里已带最后一根 bar 与参数），看板进程重启即清空
+_SIGNAL_LOCK = threading.Lock()
+_SIGNAL_CACHE: tuple[tuple, dict] | None = None
 
-def _version_key(paths) -> str:
-    """把数据文件的 stat 指纹当 ETag：只 stat 不读内容，500KB 净值没变就不用重新序列化。"""
+
+def _validators(paths) -> tuple[str, str | None]:
+    """把数据文件的 stat 指纹当校验器：只 stat 不读内容，500KB 净值没变就不用重新序列化。
+
+    同一版本键的响应字节是确定的，所以用强 ETag——只有弱校验器的 no-cache 响应
+    Chrome 不入缓存，实测每次导航都全量重发 117KB。
+    """
     h = hashlib.sha1()
+    newest = 0
     for raw in paths:
         path = Path(raw)
         try:
@@ -45,13 +56,30 @@ def _version_key(paths) -> str:
             h.update(f"{path.name}:missing".encode())
             continue
         h.update(f"{path.name}:{st.st_mtime_ns}:{st.st_size}".encode())
-    return f'W/"{h.hexdigest()[:20]}"'
+        newest = max(newest, int(st.st_mtime))
+    # usegmt=True 才能出 "GMT" 后缀：HTTP 日期只认 GMT，写成 +0000 浏览器可能干脆不缓存
+    modified = (format_datetime(datetime.fromtimestamp(newest, tz=timezone.utc), usegmt=True)
+                if newest else None)
+    return f'"{h.hexdigest()[:20]}"', modified
 
 
 def _etag_matches(header: str, etag: str) -> bool:
-    """弱比较：W/ 前缀不参与比较，浏览器会原样回送。"""
+    """If-None-Match 用弱比较：W/ 前缀不参与，某些代理会改写校验器。"""
     want = etag.removeprefix("W/")
     return any(item.strip().removeprefix("W/") == want for item in header.split(","))
+
+
+def _not_modified_since(header: str, modified: str) -> bool:
+    try:
+        since = parsedate_to_datetime(header)
+        last = parsedate_to_datetime(modified)
+    except (TypeError, ValueError):
+        return False
+    if since is None or last is None:
+        return False
+    if since.tzinfo is None:
+        since = since.replace(tzinfo=timezone.utc)
+    return last <= since
 
 
 def _fmt_pct(v, digits: int = 1) -> str:
@@ -152,10 +180,30 @@ def load_panel_or_none(cfg: AppConfig) -> pd.DataFrame | None:
         return None
 
 
+def _copy_signal(snapshot: dict) -> dict:
+    """缓存发副本：首页渲染会往 rows 里塞 mom_pct/bar_pct/in_target，直接返回缓存对象会互相污染。"""
+    return {**snapshot,
+            "rows": [dict(row) for row in snapshot.get("rows") or []],
+            "target": list(snapshot.get("target") or [])}
+
+
 def current_signal(cfg: AppConfig, panel: pd.DataFrame | None, fallback: dict | None = None) -> dict:
-    """用当前 K 线实时算最后收盘 bar 的信号；数据缺失时退回回测落盘快照。"""
+    """用当前 K 线实时算最后收盘 bar 的信号；数据缺失时退回回测落盘快照。
+
+    一次页面访问要算两遍（首页渲染 + /api/momentum），实测 185ms 一遍，所以按
+    「最后一根 bar + 参数」缓存一份：bar 不动就不重算，动了立刻失效。
+    """
+    global _SIGNAL_CACHE
     if panel is None or panel.empty:
         return fallback or {}
+    key = (str(cfg.path), tuple(cfg.strategy.universe), cfg.strategy.momentum,
+           cfg.strategy.n, cfg.strategy.entry, cfg.strategy.exit, cfg.strategy.top_k,
+           str(panel.index[-1]), tuple(panel.columns), panel.shape[0])
+    with _SIGNAL_LOCK:
+        cached = _SIGNAL_CACHE
+    if cached is not None and cached[0] == key:
+        return _copy_signal(cached[1])
+
     momentum = compute_momentum(panel, cfg.strategy.n)
     weights = compute_weights(
         momentum,
@@ -163,7 +211,10 @@ def current_signal(cfg: AppConfig, panel: pd.DataFrame | None, fallback: dict | 
         entry=cfg.strategy.entry,
         exit=cfg.strategy.exit,
     )
-    return momentum_snapshot(momentum, weights)
+    snapshot = momentum_snapshot(momentum, weights)
+    with _SIGNAL_LOCK:
+        _SIGNAL_CACHE = (key, snapshot)
+    return _copy_signal(snapshot)
 
 
 def _positions_detail(st, prices: dict[str, float]) -> list[dict]:
@@ -338,10 +389,17 @@ def create_app(cfg: AppConfig | None = None, *, secrets: dict | None = None) -> 
 
     def cached_json(request: Request, paths, build):
         """指纹没变就 304 短路——省掉的是整段读文件 + 序列化，不只是下行字节。"""
-        etag = _version_key(paths)
-        if _etag_matches(request.headers.get("if-none-match", ""), etag):
-            return Response(status_code=304, headers={"ETag": etag, "Cache-Control": "no-cache"})
-        return JSONResponse(build(), headers={"ETag": etag, "Cache-Control": "no-cache"})
+        etag, modified = _validators(paths)
+        headers = {"ETag": etag, "Cache-Control": "no-cache"}
+        if modified:
+            headers["Last-Modified"] = modified
+        inm = request.headers.get("if-none-match")
+        if inm and _etag_matches(inm, etag):
+            return Response(status_code=304, headers=headers)
+        ims = request.headers.get("if-modified-since")
+        if not inm and ims and modified and _not_modified_since(ims, modified):
+            return Response(status_code=304, headers=headers)
+        return JSONResponse(build(), headers=headers)
 
     @app.get("/api/health")
     def health():

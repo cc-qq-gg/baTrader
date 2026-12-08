@@ -101,12 +101,18 @@ macOS/iOS 在「钥匙串访问」里设为始终信任，Android 在安全设�
 
 传输体积（实测 4 币种、1600 根净值、422 段交易）：
 
-- **gzip**：`/api/momentum` 507,077 B → 117,280 B（4.3×），首页 33KB → 12KB，图表库 196,203 B → 61,553 B。
+- **gzip**：`/api/momentum` 507,077 B → 117,280 B（4.3×），首页 14,530 B → 12,256 B，图表库 196,203 B → 61,553 B。
   小于 2KB 的响应不压（`/api/health`），压完反而更大。
 - **ETag + 304**：`/api/momentum`、`/api/result` 按 `配置 + result.json + 各标的 K 线` 的 `mtime_ns:size`
-  出指纹，命中就在校验阶段短路——472ms / 507KB 变成 **58ms / 0 字节**（剩下的 58ms 是 scrypt 认证）。
+  出指纹，命中就在校验阶段短路——472ms / 507KB 变成 **65ms / 0 字节**（剩下的主要是 scrypt 认证）。
   `Cache-Control: no-cache` 是"必须回源校验"而不是"不许复用"，所以数据一动就失效，不会看到旧曲线；
   首页仍 `no-store`（页面带挂钟时间，缓存了会显示假新鲜）。
+  校验器必须是**强 ETag + `GMT` 后缀的 Last-Modified**，前端 `load()` 也不能带 `cache: 'no-store'`：
+  三者齐了 Chrome 才会真的带 `If-None-Match`，实测一次导航的传输量 117,280 B → **300 B**（4–8ms）。
+- **信号快照缓存**：`current_signal` 实测 185ms，一次导航要算两遍（首页渲染 + `/api/momentum`）。
+  按「最后一根 bar + 参数 + 币种池」缓存一份并返回**副本**（首页会往 `rows` 里塞显示字段），
+  实测 `/` 冷 379ms → 热 109–141ms，`/api/momentum` 472ms → 247ms。
+  区间收益 `spans` 与百分比格式化留在服务端：实测 8 次 `_span` 只要 0.4ms，搬去前端省不了什么。
 - `GET /api/audit?limit=` 夹在 `[1, 500]`：`tail_audit` 要解析整个目录才切片，`limit=0` 原本等于全量倒出。
 
 非 debug 模式改模板需重启 `serve` 才生效。

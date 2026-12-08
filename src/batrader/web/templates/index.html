@@ -836,7 +836,9 @@
   }
 
   async function load() {
-    const resp = await fetch('api/momentum', { cache: 'no-store' });
+    // 不带 cache:'no-store'：服务端对 /api/momentum 给了强 ETag + no-cache，
+    // 让浏览器发 If-None-Match，数据没动时拿 0 字节的 304。
+    const resp = await fetch('api/momentum');
     if (!resp.ok) throw new Error('HTTP ' + resp.status);
     S.data = await resp.json();
     S.hidden.clear();

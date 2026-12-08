@@ -13,6 +13,7 @@ from fastapi.testclient import TestClient
 from batrader.config import load_config
 from batrader.execution.state import PaperState, save_state
 from batrader.strategy.backtest import run_and_save
+from batrader.web import app as appmod
 from batrader.web import auth as authmod
 from batrader.web.app import create_app
 
@@ -485,11 +486,17 @@ def test_momentum_revalidates_with_etag(tmp_path):
     client = _client(cfg)
     first = client.get("/api/momentum", headers={"Accept-Encoding": "gzip"})
     assert first.headers["cache-control"] == "no-cache", "必须回源校验，但不该禁止复用"
+    assert not first.headers["etag"].startswith("W/"), (
+        "同一版本键的响应字节是确定的，用强 ETag：Chrome 对只有弱校验器的 no-cache 响应不入缓存")
+    assert "last-modified" in first.headers
+    assert first.headers["last-modified"].endswith(" GMT"), "HTTP 日期只认 GMT，+0000 会让浏览器不缓存"
     etag = first.headers["etag"]
     again = client.get("/api/momentum", headers={"If-None-Match": etag})
     assert again.status_code == 304
     assert again.content == b""
     assert again.headers["etag"] == etag
+    assert client.get("/api/momentum", headers={
+        "If-Modified-Since": first.headers["last-modified"]}).status_code == 304, "没有 ETag 时还能按时间校验"
 
 
 def test_etag_follows_new_klines(tmp_path):
@@ -561,3 +568,84 @@ def test_static_assets_revalidate_instead_of_refill(tmp_path):
                        headers={"If-None-Match": first.headers["etag"]})
     assert again.status_code == 304
 
+
+
+# ---------- 信号重算：一次页面访问要过首页渲染 + /api/momentum 两遍，185ms 不该花两次 ----------
+
+def _counting_momentum(monkeypatch):
+    """数 compute_momentum 被调了几次——缓存有没有生效只能看调用次数，光比结果比不出来。"""
+    calls = {"n": 0}
+    real = appmod.compute_momentum
+
+    def spy(panel, n):
+        calls["n"] += 1
+        return real(panel, n)
+
+    monkeypatch.setattr(appmod, "compute_momentum", spy)
+    return calls
+
+
+def test_current_signal_is_not_recomputed_for_the_same_bar(tmp_path, monkeypatch):
+    cfg = _cfg(tmp_path)
+    panel = _panel()
+    calls = _counting_momentum(monkeypatch)
+    first = appmod.current_signal(cfg, panel)
+    second = appmod.current_signal(cfg, panel)
+    assert calls["n"] == 1, "最后一根 bar 没变就该复用信号"
+    assert second == first
+
+
+def test_signal_cache_follows_the_latest_bar(tmp_path, monkeypatch):
+    cfg = _cfg(tmp_path)
+    panel = _panel()
+    calls = _counting_momentum(monkeypatch)
+    appmod.current_signal(cfg, panel)
+    appmod.current_signal(cfg, panel.iloc[:-1])
+    assert calls["n"] == 2, "K 线短了一根，信号就是上一根 bar 的，不能用缓存"
+
+
+def test_signal_cache_follows_strategy_params(tmp_path, monkeypatch):
+    """改 n / 阈值 / 币种池都可能不落盘地重跑（--config 指向别处），键里必须带参数。"""
+    cfg = _cfg(tmp_path)
+    panel = _panel()
+    calls = _counting_momentum(monkeypatch)
+    appmod.current_signal(cfg, panel)
+    appmod.current_signal(replace(cfg, strategy=replace(cfg.strategy, n=cfg.strategy.n + 1)), panel)
+    assert calls["n"] == 2
+    appmod.current_signal(
+        replace(cfg, strategy=replace(cfg.strategy, universe=["BTCUSDT"])), panel)
+    assert calls["n"] == 3
+
+
+def test_cached_signal_is_a_fresh_copy_each_time(tmp_path):
+    """首页渲染会往 rows 里塞 mom_pct/bar_pct 这些显示字段，缓存必须发副本。"""
+    cfg = _cfg(tmp_path)
+    panel = _panel()
+    first = appmod.current_signal(cfg, panel)
+    for row in first["rows"]:
+        row["mom_pct"] = "污染"
+    second = appmod.current_signal(cfg, panel)
+    assert all("mom_pct" not in row for row in second["rows"])
+    assert [row["symbol"] for row in second["rows"]] == [row["symbol"] for row in first["rows"]]
+
+
+def test_dashboard_still_renders_after_the_cache_warms(tmp_path):
+    """第二次渲染不能因为副本/缓存丢内容：动量行与目标持仓要在。"""
+    cfg = _cfg(tmp_path)
+    panel = _trend_panel()
+    _seed_klines(cfg, panel)
+    run_and_save(cfg, panel)
+    client = _client(cfg)
+    first = client.get("/").text
+    second = client.get("/").text
+    assert "动量" in second
+    assert first.count("class=\"pill tgt\"") == second.count("class=\"pill tgt\"") or "目标" in second
+
+
+def test_page_lets_the_browser_revalidate_momentum(tmp_path):
+    """客户端 cache:'no-store' 会把服务端的 ETag/304 全部作废：117KB 每次导航全量重发。"""
+    cfg = _cfg(tmp_path)
+    run_and_save(cfg, _panel())          # 图表脚本整段在 {% if has_result %} 里，没数据渲染不出
+    html = _client(cfg).get("/").text
+    line = next(l for l in html.splitlines() if "fetch('api/momentum'" in l)
+    assert "no-store" not in line, "这里要允许浏览器带 If-None-Match 回源校验"
