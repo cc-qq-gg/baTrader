@@ -389,8 +389,14 @@ def cmd_mail(args) -> int:
                   file=sys.stderr)
             return 1
         subject = f"邮件通道测试 {datetime.now(timezone.utc):%Y-%m-%d %H:%M:%S} UTC"
+        # 探针默认演练：邮箱不是测试资源，真要验通道得显式加 --real
         ok = mail.send(cfg, subject, "收到这封说明 config/secrets.toml 的 [email] 与 SMTP 通道都是通的。",
-                       secrets=secrets)
+                       secrets=secrets, dry_run=not args.real)
+        if not args.real:
+            print(f"探针 → {mc.receiver}：演练模式未投递（一封都没出网），"
+                  f"MIME 原文已存 {mail.dryrun_dir(cfg)}")
+            print("           确认要真发这封信再加：batrader mail --test --real")
+            return 0 if ok else 1
         print(f"探针 → {mc.receiver}：{'已送达' if ok else '失败，详见 ' + str(mail.log_path(cfg))}")
         return 0 if ok else 1
 
@@ -413,6 +419,12 @@ def cmd_mail(args) -> int:
         print("邮箱未配置：复制 config/secrets.example.toml 为 config/secrets.toml 后填入 [email]"
               "（该文件已被 git 忽略）")
         return 1
+    if mail.dry_run_enabled(secrets):
+        print(f"投递模式    演练：一封都不出网，MIME 原文只落 {mail.dryrun_dir(cfg)}"
+              f"（确认要真发用 `batrader mail --test --real`）")
+    else:
+        print(f"投递模式    真发：会投到 {mc.receiver}；跑测试/验收请先设 {mail.DRY_RUN_ENV}=1，"
+              f"`mail --test` 本身默认演练")
     print(f"SMTP        {mc.server}:{mc.port}  超时 {mail.SMTP_TIMEOUT}s  重试 {mail.SMTP_ATTEMPTS} 次")
     print(f"发件 → 收件 {mc.username} → {mc.receiver}")
     print(f"发信日志    {mail.log_path(cfg)}")
@@ -496,9 +508,12 @@ def build_parser() -> argparse.ArgumentParser:
     ac.add_argument("--json", action="store_true", help="输出 JSON，方便脚本/监控消费")
     ac.set_defaults(func=cmd_account)
 
-    m = sub.add_parser("mail", help="邮件通道自检 / 手工发信 / 排空队列")
-    m.add_argument("--check", action="store_true", help="只打印配置与队列状态（默认行为）")
-    m.add_argument("--test", action="store_true", help="前台发一封探针邮件，验证 SMTP 是否真能通")
+    m = sub.add_parser("mail", help="邮件通道自检 / 手工发信 / 排空队列（默认演练，不占邮箱）")
+    m.add_argument("--check", action="store_true", help="只打印配置、投递模式与队列状态（默认行为）")
+    m.add_argument("--test", action="store_true",
+                   help="走一遍探针信；默认演练模式只落 MIME 原文，不投递")
+    m.add_argument("--real", action="store_true",
+                   help=f"配合 --test 强制真发，压过 {mail.DRY_RUN_ENV} 与 [email] dry_run")
     m.add_argument("--send", default=None, metavar="主题", help="入队一封手工信件并立即排空")
     m.add_argument("--body", default="", help="--send 的正文")
     m.add_argument("--drain", action="store_true", help="排空队列里积压的信件")

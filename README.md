@@ -19,7 +19,7 @@ uv run batrader web-passwd        # 生成看板口令哈希（首次 serve 前�
 uv run batrader web-cert          # 签发/查看看板自签证书（非回环监听时 serve 会自动签）
 uv run batrader serve             # http://127.0.0.1:8770/ 本地看板，需 Basic 登录
 pm2 start ecosystem.config.cjs     # 常驻：一行同时起看板与实盘循环（见「常驻部署」）
-uv run batrader mail --check      # 告警邮箱配置与队列积压（不联网）
+uv run batrader mail --check      # 投递模式（真发/演练）、邮箱配置与队列积压（不联网）
 uv run batrader account           # 账户体检（只读，异常发邮件；配了密钥再跑，可进 cron）
 ```
 
@@ -151,7 +151,7 @@ uv run batrader resume              # 解除停机
 逐条投递日志），分三层，密钥只读 `config/secrets.toml` 的 `[email]`：
 
 - `notify/mail.py` 投递：SMTP 失败默认不上抛，只写 `logs/mail.log`
-  （`no_config / queued / skipped_rate_limit / sent / send_error`），限流状态落
+  （`no_config / queued / skipped_rate_limit / sent / send_error / dry_run`），限流状态落
   `logs/mail_recent.json`（排空进程每次都是新解释器，内存缓存等于没有）。
 - `notify/outbox.py` 队列：`data/state/outbox/{pending,sending,dead}`，
   认领靠 `os.rename` 的原子性，两个排空进程同时跑也不会重发；失败按 `attempts` 回队，
@@ -190,11 +190,30 @@ uv run batrader resume              # 解除停机
 `backtest`/`paper --replay` 全程静默（上万根历史 bar 一封都不该发）。
 发信是旁路：队列写失败（磁盘满、权限错）只记 `enqueue_error`/`notify_error`，绝不打断下单与落盘。
 
+### 演练模式：跑测试和验收时一封都不出网
+
+邮箱要留给真出事的时候。设 `BATRADER_MAIL_DRY_RUN=1`（或 secrets 里 `[email] dry_run = true`）后，
+`mail._deliver` 一行都不走——渲染、入队、认领、同主题限流照真发的路数跑完，
+完整 MIME 原文落 `logs/mail_dryrun/<时间>-<主题>.txt`（只留最近 20 封），`logs/mail.log` 记
+`status=dry_run`，文件末尾附一段解好码的纯文本预览，读日志不用先解 base64。
+
+- 判定优先级 **env > `[email] dry_run` > 默认真发**。默认是真发，这是有意的：
+  演练开关把生产告警静音了，比多占一格邮箱严重得多。
+- env 只要存在就生效（`=0`、`=false` 也算话），所以验收脚本既能强制演练，也能反过来强制真发。
+- 分叉只有一处：`send()` 在 `_build` 之后、重试循环之前判断，两条路径共用渲染与 `_mark_sent`，
+  所以演练时看到的发送条数跟生产口径一致。
+- `mail --check` 第一行就打印当前投递模式；`mail --test` **默认演练**，确认要真发得显式加 `--real`
+  （`--real` 压过 env 与密钥，真要验通道时拦不住）。
+- pytest 另有一层兜底：`tests/conftest.py` 把 `smtplib.SMTP_SSL` 换成必抛断言的替身，
+  忘装替身的测试会直接失败而不是发信——人工验收和子代理跑测试都受这层保护。
+
 ```bash
-uv run batrader mail --check              # 配置摘要 + 队列积压，不联网（默认动作）
-uv run batrader mail --test               # 前台发一封探针，验证 SMTP 真能通
+uv run batrader mail --check              # 投递模式 + 配置摘要 + 队列积压，不联网（默认动作）
+uv run batrader mail --test               # 演练探针：只落 MIME 原文，不投递
+uv run batrader mail --test --real        # 真发一封探针，验证 SMTP 通道（会占邮箱一格）
 uv run batrader mail --send "标题" --body "正文"   # 入队一封手工信并立即排空
 uv run batrader mail --drain              # 排空积压；有失败/死信返回非 0
+BATRADER_MAIL_DRY_RUN=1 uv run batrader account    # 体检照跑，告警信只落盘不发
 ```
 
 **未接**：进程心跳丢失告警。`heartbeat.json` 只有写入方，调度器进程本身死了就没人发信，
@@ -246,6 +265,10 @@ uv run batrader account --no-mail    # 只查不发信（排障时用）
 uv run pytest                                            # 默认套件，不访问网络
 BATRADER_NETWORK=1 uv run pytest tests/test_network.py   # 真实公共行情集成测试（只读、不下单）
 ```
+
+默认套件永不发信：`tests/conftest.py` 把 `smtplib.SMTP_SSL` 换成必抛断言的替身，同时清掉外层
+shell 残留的 `BATRADER_MAIL_DRY_RUN`，所以「默认真发」和「演练不发」两类用例都在自己
+声明的口径下跑。要人工验收信件内容，按上面「演练模式」那节落 `logs/mail_dryrun/`，别真发。
 
 ## 实盘执行（L3）
 
@@ -378,7 +401,7 @@ src/batrader/
   execution/live.py         实盘引擎：最近收盘 bar、部分成交恢复、余额对账与漂移拦截
   execution/scheduler.py    轮询调度与心跳
   execution/health.py       账户体检：只读探针、异常分类、密钥抹除、单封告警
-  notify/mail.py            SMTP 投递内核：超时、退避重试、同主题限流、投递日志
+  notify/mail.py            SMTP 投递内核：超时、退避重试、同主题限流、投递日志、演练模式
   notify/outbox.py          发信队列与子进程排空（pending/sending/dead）
   notify/ledger.py          journal 尾块腿配对：最近十笔费后、持有根数、累计磨损
   notify/letters.py         信件正文：主题结论 + 纯文本全角对齐 + 480px HTML + 告警文案表
@@ -403,7 +426,8 @@ tests/                      pytest（信号/回测/校验/解析/页面）
 成交流水另有 `data/state/journal.jsonl`（纸面）/ `live_journal*.jsonl`（实盘），
 字段含 `clientOrderId`、成交价、费用、信号收盘价、滑点 bps、调仓前后权益。
 发信侧留痕在 `logs/mail.log`（逐条投递）、`logs/mail_alerts.json`（告警冷却）、
-`logs/mail_recent.json`（同主题限流）与 `data/state/outbox/`（待发队列）。
+`logs/mail_recent.json`（同主题限流）、`logs/mail_dryrun/`（演练模式的 MIME 原文）
+与 `data/state/outbox/`（待发队列）。
 
 ## 密钥
 
@@ -421,6 +445,7 @@ username = "..."      # SMTP 登录用的发件邮箱
 password = "..."      # 授权码，不是邮箱登录密码
 receiver = "..."
 enabled = true        # 置 false 可临时停发信而不删密钥
+dry_run = false       # 置 true = 演练：一封都不出网，MIME 原文落 logs/mail_dryrun/
 ```
 
 L1 回测与 L2 纸面不需要 Binance 密钥；L3 实盘（含 testnet）才读取。当前默认 `mode = "paper"`。

@@ -16,6 +16,9 @@
  * 部署文件不该替人按下主网开关。要上主网就自己带着环境变量启动：
  *   BATRADER_ALLOW_MAINNET=1 pm2 start ecosystem.config.cjs --only batrader-live
  * 注意 pm2 的 env 取的是首次 start 时的进程环境，改完要 pm2 delete 再起。
+ *
+ * 预发想跑完整链路但不占邮箱，同样带着环境变量起：BATRADER_MAIL_DRY_RUN=1 pm2 start …
+ * （生产别设，告警静音比多发几封信贵得多）。
  */
 const path = require("path");
 
