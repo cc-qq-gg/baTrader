@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 from base64 import b64encode
 from dataclasses import replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import numpy as np
 import pandas as pd
@@ -276,7 +276,8 @@ def _append_klines(cfg, panel: pd.DataFrame, extra: int = 2) -> pd.DatetimeIndex
     return idx
 
 
-def test_refresh_run_recomputes_nav_from_latest_klines(tmp_path, monkeypatch):
+def test_refresh_run_recomputes_nav_from_latest_klines(tmp_path):
+    """没有 live 交接时，手动重算仍要从已合并的 CSV 修页面（但不取数）。"""
     import json
 
     from batrader.web import refresh
@@ -287,7 +288,6 @@ def test_refresh_run_recomputes_nav_from_latest_klines(tmp_path, monkeypatch):
     run_and_save(cfg, panel)
     idx = _append_klines(cfg, panel, extra=2)
 
-    monkeypatch.setattr(refresh, "fetch_recent", lambda *a, **k: {"BTCUSDT": {"ok": True}})
     assert refresh.run(cfg.path) == 0
 
     result = json.loads((cfg.data.backtest_dir / "result.json").read_text(encoding="utf-8"))
@@ -295,9 +295,10 @@ def test_refresh_run_recomputes_nav_from_latest_klines(tmp_path, monkeypatch):
     lock = json.loads(refresh.lock_path(cfg).read_text(encoding="utf-8"))
     assert lock["status"] == "ok"
     assert lock["finished_at"]
+    assert lock["reason"] == "rebuilt_from_klines"
 
 
-def test_refresh_run_keeps_result_when_fetch_fails(tmp_path, monkeypatch):
+def test_refresh_run_keeps_old_result_when_handoff_is_corrupt(tmp_path):
     import json
 
     from batrader.web import refresh
@@ -306,18 +307,15 @@ def test_refresh_run_keeps_result_when_fetch_fails(tmp_path, monkeypatch):
     panel = _trend_panel()
     _seed_klines(cfg, panel)
     run_and_save(cfg, panel)
-    idx = _append_klines(cfg, panel, extra=1)
+    cfg.data.state_dir.mkdir(parents=True, exist_ok=True)
+    (cfg.data.state_dir / "build_handoff.json").write_text("{not json", encoding="utf-8")
 
-    def boom(*a, **k):
-        raise RuntimeError("network down")
-
-    monkeypatch.setattr(refresh, "fetch_recent", boom)
-    assert refresh.run(cfg.path) == 0, "补数失败也要用现有数据重算"
+    assert refresh.run(cfg.path) == 1
 
     result = json.loads((cfg.data.backtest_dir / "result.json").read_text(encoding="utf-8"))
-    assert result["main"]["last"] == str(idx[-1])
+    assert result["main"]["last"] == str(panel.index[-1]), "坏交接不能把旧结果弄丢"
     lock = json.loads(refresh.lock_path(cfg).read_text(encoding="utf-8"))
-    assert lock["status"] == "ok" and "补数失败" in lock["fetch_error"]
+    assert lock["status"] == "error"
 
 
 def test_refresh_start_spawns_one_child_only(tmp_path, monkeypatch):
@@ -457,6 +455,138 @@ def test_refresh_api_endpoints(tmp_path, monkeypatch):
 
     st = client.get("/api/refresh").json()
     assert st["status"] == "running" and st["pid"] == 707070
+
+
+# ---------- 健康面：心跳、数据合成、结果是否冻结 ----------
+
+def _beat(cfg, **fields):
+    state = cfg.data.state_dir
+    state.mkdir(parents=True, exist_ok=True)
+    payload = {"ts": datetime.now(timezone.utc).isoformat(timespec="seconds"), **fields}
+    (state / "heartbeat.json").write_text(json.dumps(payload), encoding="utf-8")
+
+
+def _build_status(cfg, **fields):
+    state = cfg.data.state_dir
+    state.mkdir(parents=True, exist_ok=True)
+    (state / "build_status.json").write_text(json.dumps(fields), encoding="utf-8")
+
+
+def test_health_reports_heartbeat_mode_and_symbol_bars(tmp_path):
+    cfg = _cfg(tmp_path)
+    run_and_save(cfg, _trend_panel())
+    _beat(cfg, iteration=3, status="ok", mode="live",
+          symbols={"BTCUSDT": "2020-02-19 20:00:00", "ETHUSDT": "2020-02-19 20:00:00"})
+
+    data = _client(cfg).get("/api/health").json()
+
+    assert data["ok"] is True, "服务活着就是 ok，数据是否新鲜由 healthy 表达"
+    assert data["healthy"] is True
+    assert data["problems"] == []
+    assert data["heartbeat"]["status"] == "ok"
+    assert data["heartbeat"]["stale"] is False
+    assert data["heartbeat"]["symbols"]["BTCUSDT"] == "2020-02-19 20:00:00"
+    assert data["heartbeat"]["age_seconds"] >= 0
+
+
+def test_health_reads_live_heartbeat_file(tmp_path):
+    """live 循环写 heartbeat-live.json；健康检查不能只盯纸面的 heartbeat.json。"""
+    cfg = _cfg(tmp_path)
+    cfg = replace(cfg, execution=replace(cfg.execution, mode="live"))
+    run_and_save(cfg, _trend_panel())
+    state = cfg.data.state_dir
+    state.mkdir(parents=True, exist_ok=True)
+    (state / "heartbeat-live.json").write_text(json.dumps({
+        "ts": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "iteration": 4, "status": "data_only", "mode": "live",
+        "symbols": {"BTCUSDT": "2020-02-19 20:00:00"},
+    }), encoding="utf-8")
+
+    data = _client(cfg).get("/api/health").json()
+
+    assert data["heartbeat"]["source"] == "heartbeat-live.json"
+    assert data["heartbeat"]["status"] == "data_only"
+    assert "heartbeat_missing" not in data["problems"]
+
+
+def test_health_flags_missing_and_stale_heartbeat(tmp_path):
+    cfg = _cfg(tmp_path)
+    run_and_save(cfg, _trend_panel())
+    data = _client(cfg).get("/api/health").json()
+    assert data["heartbeat"] is None
+    assert "heartbeat_missing" in data["problems"]
+    assert data["healthy"] is False
+    assert "调度器从未心跳" in _client(cfg).get("/").text
+
+    old = (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat(timespec="seconds")
+    _beat(cfg, ts=old, status="ok", mode="live")
+    data = _client(cfg).get("/api/health").json()
+    assert data["heartbeat"]["stale"] is True
+    assert "heartbeat_stale" in data["problems"]
+    assert "调度心跳" in _client(cfg).get("/").text
+
+
+def test_health_flags_error_tick(tmp_path):
+    cfg = _cfg(tmp_path)
+    run_and_save(cfg, _trend_panel())
+    _beat(cfg, status="exception", mode="live", detail="tick 异常: boom")
+
+    data = _client(cfg).get("/api/health").json()
+    assert "heartbeat_error" in data["problems"]
+    assert "boom" in " ".join(data["messages"])
+
+
+def test_health_flags_blocked_build_and_page_banner(tmp_path):
+    cfg = _cfg(tmp_path)
+    run_and_save(cfg, _trend_panel())
+    _beat(cfg, status="ok", mode="live")
+    _build_status(cfg, status="blocked", reason="validation", validation_errors=["gap"])
+
+    data = _client(cfg).get("/api/health").json()
+    assert data["build"]["status"] == "blocked"
+    assert "build_blocked" in data["problems"]
+    body = _client(cfg).get("/").text
+    assert 'id="health-banner"' in body
+    assert "页面数据合成" in body and "validation" in body
+
+
+def test_health_flags_result_frozen_behind_new_data(tmp_path):
+    cfg = _cfg(tmp_path)
+    panel = _trend_panel()
+    run_and_save(cfg, panel[:-4])
+    _beat(cfg, status="ok", mode="live")
+    _build_status(cfg, status="ok", last=str(panel.index[-1]), bars=len(panel))
+
+    data = _client(cfg).get("/api/health").json()
+    assert data["data"]["result_last"] < data["data"]["data_last"]
+    assert "result_behind" in data["problems"]
+    assert "回测结果落后" in _client(cfg).get("/").text
+
+
+def test_web_refresh_worker_never_fetches_market_data(tmp_path, monkeypatch):
+    """取数只归 live：看板的「重算」只能吃本地已合并的 CSV，绝不碰交易所网络。"""
+    import inspect
+
+    from batrader.web import refresh
+
+    source = inspect.getsource(refresh)
+    assert "fetch_recent" not in source, "web 刷新路径不得保留任何交易所取数调用"
+
+    cfg = _cfg(tmp_path)
+    called = {}
+
+    def fake_build_once(c, audit=None):
+        called["build"] = True
+        # build_once 自带 started_at/finished_at：锁不能拿它们当自己的时间戳
+        return {"status": "ok", "started_at": "fake", "finished_at": "fake",
+                "bars": 7, "last": "2020-01-02 00:00:00", "total": 1.0}
+
+    monkeypatch.setattr(refresh.build, "build_once", fake_build_once)
+    assert refresh.run(cfg.path) == 0
+    assert called.get("build") is True
+    lock = json.loads((cfg.data.state_dir / "refresh.json").read_text(encoding="utf-8"))
+    assert lock["status"] == "ok" and lock["bars"] == 7
+    assert lock["started_at"] != "fake", "重算进程的锁时间戳不能被 build 的耗时字段覆盖"
 
 
 # ---------- 传输体积：gzip + ETag 复用，别把 500KB 净值天天重发 ----------

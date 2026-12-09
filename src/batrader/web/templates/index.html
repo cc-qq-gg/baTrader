@@ -222,12 +222,21 @@
       {% if cfg.execution.testnet %}<span class="badge">testnet</span>{% endif %}
       {% if has_result %}
         <span class="badge on">回测 {{ (result.generated_at or '')[:16]|replace('T', ' ') }}</span>
-        {% if nav_lag %}<span class="badge warn" title="本地 K 线比回测净值新 {{ nav_lag }} 根 bar，{{ '点「刷新」补数并重算' if allow_fetch else '看板只读，请用 batrader fetch && batrader backtest 更新' }}">净值落后 {{ nav_lag }} 根 bar</span>{% endif %}
+        {% if nav_lag %}<span class="badge warn" title="本地 K 线比回测净值新 {{ nav_lag }} 根 bar，{{ '点「刷新」按 live 已下载的数据重算' if allow_fetch else '看板只读，请用 batrader fetch && batrader backtest 更新' }}">净值落后 {{ nav_lag }} 根 bar</span>{% endif %}
       {% else %}
         <span class="badge warn">尚无回测结果</span>
       {% endif %}
     </div>
   </header>
+
+  {% if health and health.problems %}
+  <div class="issue error" id="health-banner">
+    <strong>数据健康</strong>
+    <ul style="margin:6px 0 0 18px">
+      {% for msg in health.messages %}<li>{{ msg }}</li>{% endfor %}
+    </ul>
+  </div>
+  {% endif %}
 
   {% if not has_result %}
   <div class="card mb16">

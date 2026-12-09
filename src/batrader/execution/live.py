@@ -103,6 +103,8 @@ class LiveEngine:
 
     def _step(self, panel: pd.DataFrame | None = None, *, now: datetime | None = None,
               check_staleness: bool = True, batch: hooks.Batch) -> StepResult:
+        # 心跳每轮都读它：先清空，抓数失败/被 kill 时绝不能把上一轮的末根冒充成本轮
+        self.symbol_last = {}
         killed, reason = self.is_killed()
         if killed:
             self._audit("execution", "skip", reason="kill_switch", detail=reason)
@@ -134,6 +136,10 @@ class LiveEngine:
             self._alert("no_closed_bar", f"截至 {now:%Y-%m-%d %H:%M} 没有已收盘的 bar，本次不调仓")
             return StepResult(skipped=True, reason="no_closed_bar")
 
+        # 数据模式和正常模式都要落逐标的末根：心跳据此解释「谁已收盘、谁还落后」
+        lasts = self._symbol_last(panel)
+        self.symbol_last = {s: (str(v) if v is not None else None) for s, v in lasts.items()}
+
         if self.data_only:
             # 没有交易密钥：行情照抓，但状态、信号、下单一步都不进入，绝不产生纸面成交
             self._audit("execution", "data_only", last_bar=str(panel.index[-1]), bars=int(len(panel)))
@@ -153,8 +159,6 @@ class LiveEngine:
             return StepResult(skipped=True, reason=f"stale_live_data:{age_h:.1f}h")
 
         # ffill 会把落后标的伪装成"最新"，只比全局末根不够；逐标的核对全市场 bar 齐了才交易
-        lasts = self._symbol_last(panel)
-        self.symbol_last = {s: (str(v) if v is not None else None) for s, v in lasts.items()}
         expected = self._expected_bar(now)
         missing = [s for s in self.cfg.strategy.universe
                    if lasts.get(s) is None or lasts[s] < expected]

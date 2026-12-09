@@ -45,18 +45,18 @@ uv run batrader account           # 账户体检（只读，异常发邮件；�
   Binance Vision 日包次日才发布，`fetch` 默认用公共 REST 补最新已收盘 bar；
   只接收 `closeTime < 交易所 serverTime` 的 bar；取不到 `/time` 时丢弃 REST 返回的
   最新一根（必为进行中），不退回本机钟，清单里 `rest_asof` 为 `null`、`clock=drop_last`。
-- **刷新按钮 = 补数 + 重算回测（默认关闭）**：净值曲线读的是 `data/backtest/result.json`，只有
-  `batrader backtest` 会写它，所以光刷新页面曲线不会往前走。页面顶部显示
+- **刷新按钮 = 只重算，不取数（默认关闭）**：净值曲线读的是 `data/backtest/result.json`，只有
+  `batrader backtest` / live 的异步合成会写它，所以光刷新页面曲线不会往前走。页面顶部显示
   `净值落后 N 根 bar`（`meta.nav_lag_bars` = 本地最后一根 K 线 − 净值最后一根）。
   默认 `[web] allow_fetch = false`：按钮位置渲染成「只读看板」，`POST /api/refresh` 直接 403
   （`reason = web_fetch_disabled`），既不读锁也不起子进程——看板被公网访问时不能成为取数入口。
-  置 true 后点「刷新」才会触发 `batrader/web/refresh.py` 起一个**独立子进程**
-  跑 `fetch_recent` + `run_and_save`，前端每 900ms 轮询 `GET /api/refresh`，完成后 reload。
-  重算不放进 serve 进程，是为了不吃 GIL / 事件循环，不去碰 `paper/live --loop` 那条交易路径；
-  `data/state/refresh.json` 做锁（pid 已死或超过 900s 视为卡死可重开），重复点击只会等不会堆进程；
-  所有落盘走 tmp + `os.replace`，交易进程永远读不到半截文件；补数失败也照样用现有数据重算，
-  旧 `result.json` 不会被坏数据覆盖，结果记进审计 `signal/refresh_done`。
-  保持只读时，更新数据请在服务器上 `batrader fetch && batrader backtest`（或交给 cron）。
+  置 true 后点「刷新」触发 `batrader/web/refresh.py` 起一个**独立子进程**：有 live 交接就先合并
+  再校验回测，没有交接就直接从已合并的 CSV 重算，**绝不连交易所**——取数始终只归 live 一个进程。
+  前端每 900ms 轮询 `GET /api/refresh`，完成后 reload。重算不放进 serve 进程，是为了不吃
+  GIL / 事件循环，不去碰 `paper/live --loop` 那条交易路径；`data/state/refresh.json` 做锁
+  （pid 已死或超过 900s 视为卡死可重开），重复点击只会等不会堆进程；所有落盘走 tmp +
+  `os.replace`，交易进程永远读不到半截文件；坏交接只落错误状态，旧 `result.json` 不会被覆盖，
+  结果记进审计 `signal/refresh_done`。
 - **年度收益**：右侧年度条，点年份展开该年交易段（入场/出场/标的/持有/收益）。
 - **保留**：当前信号（动量排行条 + 目标仓位）、纸面账户、实盘账户（待确认订单、
   对账漂移）、数据健康与审计流水。
@@ -98,7 +98,11 @@ macOS/iOS 在「钥匙串访问」里设为始终信任，Android 在安全设�
 时间戳统一为 UTC 毫秒，前端按区间切片。`signal` 按最新收盘 bar 实时计算，`data_last`
 是本地 K 线最后一根的时间，`meta.nav_lag_bars` 是净值快照的落后根数。
 交易段只带 `entry_ms / exit_ms`（不再重复一份 ISO 字符串），显示用的 `12-31 16:00` 由前端格式化。
-`POST /api/refresh` 起子进程补数并重算（`allow_fetch = true` 时），`GET /api/refresh` 返回锁状态（`running / status / last / bars`）。
+`POST /api/refresh` 起独立子进程只从本地行情重算（`allow_fetch = true` 时，不取数），
+`GET /api/refresh` 返回锁状态（`running / status / last / bars`）。
+`GET /api/health` 返回 `ok / mode / strategy / healthy / problems / messages`，以及
+`heartbeat`（`status / mode / symbols / age_seconds / stale`）、`build`（最近一次合成状态）
+和 `data`（`data_last / result_last / behind`）。`ok` 只表示服务能应答，数据是否新鲜看 `healthy`。
 图表库为 vendor 静态文件，`/static/vendor/...`。
 
 传输体积（实测 4 币种、1600 根净值、422 段交易）：
@@ -140,7 +144,10 @@ uv run batrader resume              # 解除停机
 - **对账**：每个 step 结束核对 `cash/positions/equity` 与内存撮合器一致，写 `reconcile/ok|drift`。
 - **WAL**：每笔成交先写 `data/state/journal.jsonl`（含 `order_id`、`ts`、信号 bar/收盘价、滑点、调仓前后权益），再落状态快照。
 - **权益流水**：每处理一根 bar 追加 `data/state/equity.jsonl`（纸面）/ `equity-live*.jsonl`（实盘），不删档，避免 `equity_curve` 5000 点上限丢失长期曲线。
-- **心跳**：`data/state/heartbeat.json` 记录调度轮次与状态，页面可见。
+- **心跳与健康**：`data/state/heartbeat.json` 记录 `ts / iteration / status / mode / detail`
+  与逐标的末根 bar；`GET /api/health` 汇总心跳年龄、`build_status.json` 的合成状态、回测结果
+  是否落后于已合并数据，给出 `healthy / problems / messages`。页面顶部有「数据健康」横幅：
+  调度掉线/从未心跳、tick 异常、数据合成 `blocked|error`、结果冻结都会直接写出来。
 
 纸面撮合按成交额逐笔收费，与回测的 `Σ|Δw|` 口径存在二阶差异；
 真实数据 6.2 年全量回放与 10bp 回测终值相差约 +0.03%（5,784,956 vs 5,783,113，初始 10,000），
@@ -217,8 +224,9 @@ uv run batrader mail --drain              # 排空积压；有失败/死信返�
 BATRADER_MAIL_DRY_RUN=1 uv run batrader account    # 体检照跑，告警信只落盘不发
 ```
 
-**未接**：进程心跳丢失告警。`heartbeat.json` 只有写入方，调度器进程本身死了就没人发信，
-需要外部看门狗（launchd/cron 检查心跳时间戳）才能覆盖，留作后续。
+**未接**：进程心跳丢失的**邮件**告警。看板与 `/api/health` 已能显示心跳过期/从未心跳，
+但调度器进程本身死了就没人写 `heartbeat.json`，也就没人发信；要主动推送仍需外部看门狗
+（launchd/cron 检查心跳时间戳），留作后续。
 
 ## 账户体检
 

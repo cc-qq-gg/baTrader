@@ -127,6 +127,19 @@ def test_engine_data_only_fetches_but_never_touches_state(tmp_path):
     assert '"data_only"' in log
 
 
+def test_engine_data_only_records_symbol_last_for_heartbeat(tmp_path):
+    """数据模式不交易，但心跳仍要能说出每个标的的末根 bar，页面才好判断新鲜度。"""
+    cfg = _cfg(tmp_path)
+    engine = LiveEngine(cfg, exchange=FakeExchange(), audit=AuditLog(tmp_path / "logs"),
+                        dry_run=False, data_only=True)
+
+    engine.step()
+
+    # 抓取路径按 drop-last 丢掉进行中末根，心跳应报告最后一根已收盘 bar
+    last = str(_panel().index[-2])
+    assert engine.symbol_last == {s: last for s in cfg.strategy.universe}
+
+
 def test_engine_data_only_reports_fetch_failure(tmp_path, monkeypatch):
     cfg = _cfg(tmp_path)
     alerts: list[tuple[str, str]] = []

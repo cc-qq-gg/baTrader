@@ -1,8 +1,10 @@
-"""刷新任务：补最新已收盘 bar 并重算回测，跑在独立子进程里。
+"""刷新任务：只吃本地已合并的行情重算回测，跑在独立子进程里。
 
-为什么要子进程：`batrader serve` 是看板，交易循环是另一个进程（paper/live --loop）。
-重算本身只要 1 秒左右，但放在 serve 进程里会抢 GIL 和事件循环，放在交易进程里更糟；
-独立子进程既不阻塞页面请求，也不与调度器共享解释器。
+取数归 live 一个进程：看板点「刷新」只把 live 已经落盘/交接的数据重新合成一次，
+绝不自己去连交易所，否则页面和交易会各抓一份、口径还可能对不上。
+
+为什么要子进程：`batrader serve` 是看板，重算本身只要 1 秒左右，但放在 serve
+进程里会抢 GIL 和事件循环；独立子进程既不阻塞页面请求，也不与调度器共享解释器。
 
 并发用 data/state/refresh.json 这把锁串行化：重复点击只会等，不会堆进程；
 锁里的 pid 已死、或 started_at 超过 STALE_SECONDS，都视为卡死并允许重新起一个。
@@ -18,7 +20,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from ..config import load_config
-from ..data.pipeline import fetch_recent, load_panel
+from ..data import build
+from ..data.pipeline import load_panel
 from ..data.store import read_json
 from ..logging_setup import AuditLog
 from ..strategy.backtest import run_and_save
@@ -80,39 +83,30 @@ def start(cfg) -> dict:
 
 
 def run(cfg_path) -> int:
-    """子进程入口：补数失败也要用现有数据重算，绝不把旧的 result.json 弄丢。"""
+    """子进程入口：从 live 交接/已合并的本地行情重算，失败也不碰旧 result.json。"""
     cfg = load_config(cfg_path)
     audit = AuditLog(cfg.logging.dir)
-    fetch_error = None
     try:
-        report = fetch_recent(cfg, audit)
-        bad = [s for s, r in (report or {}).items() if isinstance(r, dict) and not r.get("ok")]
-        if bad:
-            fetch_error = f"补数部分失败: {','.join(bad)}"
-    except Exception as exc:
-        fetch_error = f"补数失败: {exc!r}"
-        audit.event("error", "refresh_fetch_failed", error=fetch_error)
-
-    try:
-        payload = run_and_save(cfg, load_panel(cfg))
-        main = payload["main"]
-        result = {
-            "status": "ok",
-            "bars": main["bars"],
-            "last": main["last"],
-            "total": main["total"],
-            "cost_bps": main["cost_bps"],
-        }
+        result = build.build_once(cfg, audit)
+        if result.get("status") == "skipped" and result.get("reason") == "no_handoff":
+            # 没有 live 交接时仍要能修页面：直接吃已合并的 CSV 重算，不连交易所
+            payload = run_and_save(cfg, load_panel(cfg))
+            main = payload.get("main") or {}
+            result = {"status": "ok", "reason": "rebuilt_from_klines",
+                      "bars": main.get("bars"), "last": main.get("last"),
+                      "total": main.get("total"), "cost_bps": main.get("cost_bps")}
     except Exception as exc:
         result = {"status": "error", "error": f"{exc!r}"}
-        audit.event("error", "refresh_backtest_failed", error=result["error"])
-    if fetch_error:
-        result["fetch_error"] = fetch_error
+        audit.event("error", "refresh_build_failed", error=result["error"])
+    build.write_status(cfg, result)
 
     audit.event("signal", "refresh_done", **result)
+    # 只把摘要写进锁：build 的耗时字段会和时间戳撞名，merged 明细也不该塞进轮询响应
+    summary = {k: result[k] for k in ("reason", "error", "bars", "last", "total", "cost_bps")
+               if k in result}
     _write_lock(cfg, status=result["status"], pid=os.getpid(), started_at=_now(),
-                finished_at=_now(), **{k: v for k, v in result.items() if k != "status"})
-    return 0 if result["status"] == "ok" else 1
+                finished_at=_now(), **summary)
+    return 0 if result["status"] in ("ok", "skipped") else 1
 
 
 if __name__ == "__main__":

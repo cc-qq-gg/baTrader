@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import json
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -81,9 +82,16 @@ def run_loop(engine: PaperEngine, audit: AuditLog, *, poll_seconds: int = 300,
                     reason=(detail.split(":", 1)[0] if detail else "scheduler_exception"),
                     detail=detail,
                 )
-            heartbeat.write_text(
-                f'{{"ts": "{_now()}", "iteration": {it}, "status": "{status}"}}', encoding="utf-8"
-            )
+            # 看板只读这一个文件判断「还活不活、卡在哪个标的」：mode/detail/逐标的末根都要带上
+            beat = {
+                "ts": _now(),
+                "iteration": it,
+                "status": status,
+                "mode": str(getattr(engine.cfg.execution, "mode", "")),
+                "detail": detail,
+                "symbols": getattr(engine, "symbol_last", None) or {},
+            }
+            heartbeat.write_text(json.dumps(beat, ensure_ascii=False), encoding="utf-8")
             if max_iterations is not None and it >= max_iterations:
                 break
             waiting = detail.startswith("symbol_not_ready")

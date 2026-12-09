@@ -20,6 +20,7 @@ from starlette.middleware.gzip import GZipMiddleware
 from starlette.responses import Response
 
 from ..config import AppConfig, load_config, load_secrets
+from ..data import build
 from ..data.pipeline import data_status, load_panel
 from ..data.store import read_json
 from ..data.validate import interval_ms
@@ -187,6 +188,94 @@ def load_panel_or_none(cfg: AppConfig) -> pd.DataFrame | None:
         return load_panel(cfg)
     except (RuntimeError, FileNotFoundError):
         return None
+
+
+def health_snapshot(cfg: AppConfig, *, result: dict | None = None) -> dict:
+    """只读 state 文件回答三件事：调度还活着吗、页面数据合成到哪、结果是否冻结。
+
+    `ok` 表示服务本身能应答；数据是否新鲜归 `healthy`/`problems`，二者不能混，
+    否则健康检查一报错就把整页监控看成服务挂了。
+    """
+    now = datetime.now(timezone.utc)
+    problems: list[str] = []
+    messages: list[str] = []
+
+    # live 写 heartbeat-live*.json，纸面写 heartbeat.json：按运行模式先找对应的那个，
+    # 否则实盘部署会被误判成「从未心跳」
+    names = (("heartbeat-live.json", "heartbeat.json", "heartbeat-live.dryrun.json")
+             if str(cfg.execution.mode) == "live"
+             else ("heartbeat.json", "heartbeat-live.json", "heartbeat-live.dryrun.json"))
+    beat_name = next((n for n in names if (Path(cfg.data.state_dir) / n).exists()), None)
+    raw_beat = read_json(Path(cfg.data.state_dir) / beat_name, default=None) if beat_name else None
+    heartbeat = None
+    if raw_beat:
+        try:
+            beat_ts = datetime.fromisoformat(str(raw_beat.get("ts")))
+        except (TypeError, ValueError):
+            beat_ts = None
+        if beat_ts is not None and beat_ts.tzinfo is None:
+            beat_ts = beat_ts.replace(tzinfo=timezone.utc)
+        age = (now - beat_ts).total_seconds() if beat_ts is not None else None
+        # 循环每 poll_seconds 醒一次；3 倍还没心跳就按掉线算，不等到下一根 bar 才报警
+        stale_after = max(600, 3 * int(cfg.execution.poll_seconds))
+        stale = age is None or age > stale_after
+        heartbeat = {**raw_beat,
+                     "source": beat_name,
+                     "age_seconds": None if age is None else round(age, 1),
+                     "stale": stale,
+                     "stale_after_seconds": stale_after}
+        if stale:
+            problems.append("heartbeat_stale")
+            mins = "未知" if age is None else int(age // 60)
+            messages.append(
+                f"调度心跳已 {mins} 分钟未更新（最后 {raw_beat.get('ts')}，"
+                f"状态 {raw_beat.get('status')}）：数据不会自动更新"
+            )
+        elif str(raw_beat.get("status")) in ("error", "exception"):
+            problems.append("heartbeat_error")
+            messages.append(
+                f"调度器最近一次 tick {raw_beat.get('status')}：{raw_beat.get('detail') or '无详情'}"
+            )
+    else:
+        problems.append("heartbeat_missing")
+        messages.append("调度器从未心跳：数据不会自动更新，请确认 live 进程在运行（pm2 list）")
+
+    built = read_json(cfg.data.state_dir / build.STATUS_NAME, default=None)
+    if built and str(built.get("status")) in ("blocked", "error"):
+        problems.append("build_blocked")
+        detail = built.get("reason") or built.get("error") or "未知原因"
+        extra = built.get("validation_errors") or built.get("unaligned") or built.get("missing")
+        if extra:
+            detail = f"{detail}（{', '.join(str(x) for x in extra)}）"
+        messages.append(
+            f"页面数据合成未完成（{built.get('status')} / {detail}）：页面可能落后于最新行情"
+        )
+
+    result = result if result is not None else (read_json(
+        cfg.data.backtest_dir / "result.json", default={}) or {})
+    result_last = (result.get("main") or {}).get("last")
+    # 合成状态里的 last 才是已合并数据的末根；没有它时退回归档结果，不误报
+    data_last = (built or {}).get("last") or result_last
+    behind = False
+    if result_last and data_last:
+        try:
+            behind = pd.Timestamp(data_last) > pd.Timestamp(result_last)
+        except (TypeError, ValueError):
+            behind = False
+    if behind:
+        problems.append("result_behind")
+        messages.append(
+            f"回测结果落后最新行情（结果 {result_last} < 数据 {data_last}）：数据合成未跑完"
+        )
+
+    return {
+        "healthy": not problems,
+        "heartbeat": heartbeat,
+        "build": built,
+        "data": {"data_last": data_last, "result_last": result_last, "behind": behind},
+        "problems": problems,
+        "messages": messages,
+    }
 
 
 def _copy_signal(snapshot: dict) -> dict:
@@ -412,7 +501,8 @@ def create_app(cfg: AppConfig | None = None, *, secrets: dict | None = None) -> 
 
     @app.get("/api/health")
     def health():
-        return {"ok": True, "mode": cfg.execution.mode, "strategy": cfg.strategy.name}
+        return {"ok": True, "mode": cfg.execution.mode, "strategy": cfg.strategy.name,
+                **health_snapshot(cfg)}
 
     @app.get("/api/result")
     def api_result(request: Request):
@@ -518,6 +608,7 @@ def create_app(cfg: AppConfig | None = None, *, secrets: dict | None = None) -> 
         kill_path = cfg.data.state_dir / "KILL"
         kill = read_json(kill_path, default=None) if kill_path.exists() else None
         heartbeat = read_json(cfg.data.state_dir / "heartbeat.json", default=None)
+        health = health_snapshot(cfg, result=result)
 
         return templates.TemplateResponse(
             request,
@@ -538,6 +629,7 @@ def create_app(cfg: AppConfig | None = None, *, secrets: dict | None = None) -> 
                 "account_errors": account_errors,
                 "kill": kill,
                 "heartbeat": heartbeat,
+                "health": health,
                 "allow_fetch": cfg.web.allow_fetch,
                 "data_last": str(panel.index[-1]) if panel is not None and not panel.empty else None,
                 "nav_lag": nav_lag_bars(cfg, result, panel),
