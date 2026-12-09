@@ -51,7 +51,7 @@ data_api_base = "https://data-api.binance.vision"  # 实盘行情公共域（免
 # require_keys = true      # 缺密钥时是否直接拒绝启动；默认 false = 只关交易、行情照抓
 
 [web]
-host = "127.0.0.1"
+host = "0.0.0.0"
 port = 8770
 allow_fetch = false    # 默认只读：页面只返回已落盘数据，不触发服务端补数与重算
 tls = "auto"           # auto=非回环监听时自动自签并走 HTTPS（只绑 127.0.0.1 仍是 http）
