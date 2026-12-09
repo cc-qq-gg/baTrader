@@ -550,6 +550,35 @@ def test_health_flags_blocked_build_and_page_banner(tmp_path):
     assert "页面数据合成" in body and "validation" in body
 
 
+def test_health_flags_result_built_with_old_strategy_params(tmp_path):
+    cfg = _cfg(tmp_path)
+    run_and_save(cfg, _trend_panel())
+    _beat(cfg, status="ok", mode="live")
+    path = cfg.data.backtest_dir / "result.json"
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    payload["strategy"]["n"] = 999
+    path.write_text(json.dumps(payload), encoding="utf-8")
+
+    data = _client(cfg).get("/api/health").json()
+
+    assert "result_stale_config" in data["problems"]
+    body = _client(cfg).get("/").text
+    assert "不是当前策略参数生成" in body and "n" in body
+
+
+def test_health_explains_interval_mismatch(tmp_path):
+    cfg = _cfg(tmp_path)
+    run_and_save(cfg, _trend_panel())
+    _beat(cfg, status="ok", mode="live")
+    _build_status(cfg, status="blocked", reason="interval_mismatch",
+                  retryable=False, mismatched=["BTCUSDT"])
+
+    body = _client(cfg).get("/").text
+
+    assert "interval_mismatch" in body
+    assert "周期" in body and "清理归档" in body, "不可修复要给下一步动作"
+
+
 def test_health_flags_result_frozen_behind_new_data(tmp_path):
     cfg = _cfg(tmp_path)
     panel = _trend_panel()

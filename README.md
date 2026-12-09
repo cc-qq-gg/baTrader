@@ -147,7 +147,8 @@ uv run batrader resume              # 解除停机
 - **心跳与健康**：`data/state/heartbeat.json` 记录 `ts / iteration / status / mode / detail`
   与逐标的末根 bar；`GET /api/health` 汇总心跳年龄、`build_status.json` 的合成状态、回测结果
   是否落后于已合并数据，给出 `healthy / problems / messages`。页面顶部有「数据健康」横幅：
-  调度掉线/从未心跳、tick 异常、数据合成 `blocked|error`、结果冻结都会直接写出来。
+  调度掉线/从未心跳、tick 异常、数据合成 `blocked|error`（周期不匹配会给清理/重抓提示）、
+  结果冻结、以及**结果由旧策略参数生成**（`result_stale_config`）都会直接写出来。
 
 纸面撮合按成交额逐笔收费，与回测的 `Σ|Δw|` 口径存在二阶差异；
 真实数据 6.2 年全量回放与 10bp 回测终值相差约 +0.03%（5,784,956 vs 5,783,113，初始 10,000），
@@ -326,6 +327,10 @@ uv run batrader live-state            # 查看实盘本地状态 JSON
   只有校验通过且各标的末根对齐才重算 `data/backtest/result.json`，状态落
   `data/state/build_status.json`。合并/校验/回测失败、子进程起不来都只写状态和审计，
   绝不回传交易路径；需要人工补算时随时 `batrader build`。
+  **周期不匹配先拦在合并前**：已有 CSV 或新行的众数间隔与 `strategy.interval` 不一致时，
+  整轮拒写（一根都不并），状态标 `blocked / interval_mismatch` 且 `retryable = false`；
+  `after_fetch` 在配置指纹不变时直接退避（`blocked_interval_mismatch`），不再每根 bar 白跑一次，
+  换回原周期或清理归档后自动恢复。
 - **边界后唤醒**：调度器把下一次唤醒压到收盘边界后 20s（同时不超过 `poll_seconds`），
   只用于缩短成交延迟；正确性由 drop-last 保证。
 - **幂等下单**：`clientOrderId = bt + sha1(bar|symbol|side)[:24]`；重试/重启先按

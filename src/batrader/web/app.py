@@ -244,15 +244,32 @@ def health_snapshot(cfg: AppConfig, *, result: dict | None = None) -> dict:
     if built and str(built.get("status")) in ("blocked", "error"):
         problems.append("build_blocked")
         detail = built.get("reason") or built.get("error") or "未知原因"
-        extra = built.get("validation_errors") or built.get("unaligned") or built.get("missing")
+        extra = (built.get("validation_errors") or built.get("unaligned")
+                 or built.get("missing") or built.get("mismatched"))
         if extra:
             detail = f"{detail}（{', '.join(str(x) for x in extra)}）"
+        hints = {"interval_mismatch": "CSV 周期与 strategy.interval 不一致：换回原周期或清理归档后重抓"}
+        if built.get("reason") in hints:
+            detail = f"{detail}；{hints[built['reason']]}"
         messages.append(
             f"页面数据合成未完成（{built.get('status')} / {detail}）：页面可能落后于最新行情"
         )
 
     result = result if result is not None else (read_json(
         cfg.data.backtest_dir / "result.json", default={}) or {})
+    # 改完 strategy.toml 但还没重算时，页面会一本正经地展示旧参数的结果，必须点破
+    archived = result.get("strategy") or {}
+    stale_params = [key for key in ("name", "universe", "interval", "momentum", "n",
+                                    "entry", "exit", "top_k", "cost_bps", "start", "oos_start")
+                    if key in archived and archived[key] != getattr(cfg.strategy, key, None)]
+    if stale_params:
+        problems.append("result_stale_config")
+        messages.append(
+            "回测结果不是当前策略参数生成的（"
+            + "、".join(stale_params)
+            + " 已变）：等 live 抓完重算，或手动执行 batrader build"
+        )
+
     result_last = (result.get("main") or {}).get("last")
     # 合成状态里的 last 才是已合并数据的末根；没有它时退回归档结果，不误报
     data_last = (built or {}).get("last") or result_last
