@@ -127,8 +127,11 @@ def test_engine_data_only_fetches_but_never_touches_state(tmp_path):
     assert '"data_only"' in log
 
 
-def test_engine_data_only_reports_fetch_failure(tmp_path):
+def test_engine_data_only_reports_fetch_failure(tmp_path, monkeypatch):
     cfg = _cfg(tmp_path)
+    alerts: list[tuple[str, str]] = []
+    monkeypatch.setattr("batrader.execution.live.hooks.alert",
+                        lambda cfg, *, mode=None, reason, detail="", cooldown=0: alerts.append((reason, detail)))
     engine = LiveEngine(cfg, exchange=FakeExchange(error=ExchangeError("boom")),
                         audit=AuditLog(tmp_path / "logs"), dry_run=False, data_only=True)
 
@@ -136,6 +139,7 @@ def test_engine_data_only_reports_fetch_failure(tmp_path):
 
     assert res.skipped and res.reason == "exchange_panel_error"
     assert engine.load() is None
+    assert [reason for reason, _ in alerts] == ["exchange_panel_error"], "抓数失败要告警一次"
 
 
 def _patch_ctx(monkeypatch, tmp_path, cfg):

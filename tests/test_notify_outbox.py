@@ -96,6 +96,18 @@ def recorder(monkeypatch):
     return install
 
 
+def test_conftest_blocks_spawning_the_real_drainer():
+    """护栏自检：排空子进程读的是真实 secrets，测试里必须一只都起不来。
+
+    之前 conftest 只是删掉 BATRADER_MAIL_DRY_RUN，子进程照样继承了干净的 env 加真实密钥，
+    于是跑一遍测试就往真实邮箱灌几十封。拦在 spawn 这一步才是唯一可靠的。
+    """
+    import subprocess
+
+    with pytest.raises(AssertionError):
+        subprocess.Popen([sys.executable, "-m", "batrader.notify.outbox", "/tmp/strategy.toml"])
+
+
 def test_enqueue_only_writes_a_file(tmp_path, recorder):
     """入队 = 落一个 json：不联网、不等 SMTP，交易进程里最贵的一步是 os.replace。"""
     cfg = _cfg(tmp_path)
