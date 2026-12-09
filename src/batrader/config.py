@@ -78,6 +78,9 @@ class ExecutionConfig:
     catchup_limit: int = 2000
     poll_seconds: int = 300
     live_max_staleness_hours: float = 9.0
+    # 边界后交易所行情未必立刻出齐：短睡重试，避免晚发布几秒就丢掉一整轮
+    live_freshness_retry_seconds: int = 30
+    live_freshness_retries: int = 3
     live_order_timeout_seconds: int = 45
     live_order_poll_seconds: float = 2.0
     live_max_retries: int = 3
@@ -94,6 +97,8 @@ class ExecutionConfig:
             raise ConfigError("execution.live_order_timeout_seconds / live_order_poll_seconds 必须为正")
         if self.live_max_retries < 1:
             raise ConfigError("execution.live_max_retries 至少为 1")
+        if self.live_freshness_retry_seconds < 0 or self.live_freshness_retries < 0:
+            raise ConfigError("execution.live_freshness_retry_seconds / live_freshness_retries 不能为负")
         if self.live_max_clock_skew_seconds <= 0:
             raise ConfigError("execution.live_max_clock_skew_seconds 必须为正")
         if not 0 <= self.live_fee_buffer < 0.05:
@@ -208,6 +213,8 @@ def load_config(path: str | Path | None = None) -> AppConfig:
             catchup_limit=int(ex.get("catchup_limit", 2000)),
             poll_seconds=int(ex.get("poll_seconds", 300)),
             live_max_staleness_hours=float(ex.get("live_max_staleness_hours", 9.0)),
+            live_freshness_retry_seconds=int(ex.get("live_freshness_retry_seconds", 30)),
+            live_freshness_retries=int(ex.get("live_freshness_retries", 3)),
             live_order_timeout_seconds=int(ex.get("live_order_timeout_seconds", 45)),
             live_order_poll_seconds=float(ex.get("live_order_poll_seconds", 2.0)),
             live_max_retries=int(ex.get("live_max_retries", 3)),

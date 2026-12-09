@@ -37,6 +37,9 @@ def run_loop(engine: PaperEngine, audit: AuditLog, *, poll_seconds: int = 300,
     heartbeat = Path(getattr(engine, "heartbeat_path", Path(engine.cfg.data.state_dir) / "heartbeat.json"))
     heartbeat.parent.mkdir(parents=True, exist_ok=True)
     interval_seconds = interval_ms(engine.cfg.strategy.interval) / 1000.0
+    retry_seconds = int(getattr(engine.cfg.execution, "live_freshness_retry_seconds", 30))
+    retry_limit = int(getattr(engine.cfg.execution, "live_freshness_retries", 3))
+    retry_used = 0
 
     try:
         held = proclock.acquire_for(engine)
@@ -56,7 +59,8 @@ def run_loop(engine: PaperEngine, audit: AuditLog, *, poll_seconds: int = 300,
             try:
                 res = engine.step()
                 status = "error" if res.reason and res.reason.startswith(
-                    ("stale_data", "stale_live_data", "no_data", "reconcile_drift", "exchange_")
+                    ("stale_data", "stale_live_data", "symbol_not_ready", "no_data",
+                     "reconcile_drift", "exchange_")
                 ) else "ok"
                 audit.event("scheduler", "tick", **res.to_dict(), elapsed=round(time.time() - started, 3))
             except Exception as exc:  # 调度器不能因单次异常退出
@@ -77,7 +81,14 @@ def run_loop(engine: PaperEngine, audit: AuditLog, *, poll_seconds: int = 300,
             )
             if max_iterations is not None and it >= max_iterations:
                 break
-            time.sleep(next_wake(time.time(), interval_seconds, poll_seconds=poll_seconds))
+            waiting = detail.startswith("symbol_not_ready")
+            if waiting and retry_seconds > 0 and retry_used < retry_limit:
+                retry_used += 1
+                time.sleep(float(retry_seconds))
+            else:
+                if not waiting:
+                    retry_used = 0
+                time.sleep(next_wake(time.time(), interval_seconds, poll_seconds=poll_seconds))
     finally:
         # pm2 stop / Ctrl-C 走的是异常路径：不显式释放的话 traceback 会拽住这帧，
         # 锁要到解释器回收 fd 才断，重启窗口里就可能被自己的旧锁挡在门外

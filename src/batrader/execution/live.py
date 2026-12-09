@@ -47,6 +47,9 @@ class LiveEngine:
         # 邮件前缀：跑 live 命令时即使配置仍写 paper，告警也必须标实盘，否则会被读成纸面账户
         self.notify_mode = "纸面演练" if dry_run else "live"
         self.notify_enabled = True
+        # 由 _fetch_panel 回填：填充前的逐标的末根，注入 panel 时为 None
+        self._raw_last: dict[str, pd.Timestamp | None] | None = None
+        self.symbol_last: dict[str, str | None] = {}
         self._broker = PaperBroker(
             cfg.execution.paper_capital,
             cfg.execution.paper_fee_bps,
@@ -102,6 +105,8 @@ class LiveEngine:
         if getattr(now, "tzinfo", None) is not None:
             now = now.replace(tzinfo=None)
         injected = panel is not None
+        if injected:
+            self._raw_last = None
         try:
             panel = panel if panel is not None else self._fetch_panel()
         except ExchangeError as exc:
@@ -132,6 +137,19 @@ class LiveEngine:
                 f"超过阈值 {self.cfg.execution.live_max_staleness_hours}h，本次不调仓",
             )
             return StepResult(skipped=True, reason=f"stale_live_data:{age_h:.1f}h")
+
+        # ffill 会把落后标的伪装成"最新"，只比全局末根不够；逐标的核对全市场 bar 齐了才交易
+        lasts = self._symbol_last(panel)
+        self.symbol_last = {s: (str(v) if v is not None else None) for s, v in lasts.items()}
+        expected = self._expected_bar(now)
+        missing = [s for s in self.cfg.strategy.universe
+                   if lasts.get(s) is None or lasts[s] < expected]
+        if missing:
+            detail = "，".join(f"{s} 末根 {lasts.get(s) or '无'}" for s in missing)
+            self._audit("execution", "skip", reason="symbol_not_ready",
+                        expected=str(expected), missing=missing, symbol_last=self.symbol_last)
+            self._alert("symbol_not_ready", f"应收盘 bar {expected}：{detail}；本轮不交易")
+            return StepResult(skipped=True, reason="symbol_not_ready:" + ",".join(missing))
 
         st = self.load()
         prices = self._prices(panel, panel.index[-1])
@@ -547,10 +565,22 @@ class LiveEngine:
         dropped = recent.index[-1] if len(recent) else None
         if dropped is not None:
             recent = recent.iloc[:-1]
+        local_last: dict[str, pd.Timestamp] = {}
         try:
-            local = load_panel(self.cfg)
+            local = load_panel(self.cfg, last_times=local_last)
         except RuntimeError:
             local = None
+        raw: dict[str, pd.Timestamp | None] = {}
+        for s in self.cfg.strategy.universe:
+            cands = []
+            if local_last.get(s) is not None:
+                cands.append(local_last[s])
+            if s in recent.columns:
+                seen = recent[s].last_valid_index()
+                if seen is not None:
+                    cands.append(pd.Timestamp(seen))
+            raw[s] = max(cands) if cands else None
+        self._raw_last = raw
         if local is None or local.empty:
             merged = recent
         else:
@@ -575,6 +605,21 @@ class LiveEngine:
         step = pd.Timedelta(milliseconds=interval_ms(self.cfg.strategy.interval))
         closed = (panel.index + step) <= pd.Timestamp(now)
         return panel[closed]
+
+    def _expected_bar(self, now: datetime) -> pd.Timestamp:
+        """按交易所时钟，此刻本应已收盘的最后一根 bar（整点对齐，向前退一格）。"""
+        step = pd.Timedelta(milliseconds=interval_ms(self.cfg.strategy.interval))
+        epoch = (pd.Timestamp(now) - pd.Timestamp("1970-01-01")) // step
+        return pd.Timestamp("1970-01-01") + (epoch - 1) * step
+
+    def _symbol_last(self, panel: pd.DataFrame) -> dict[str, pd.Timestamp | None]:
+        if self._raw_last is not None:
+            return {s: self._raw_last.get(s) for s in self.cfg.strategy.universe}
+        out: dict[str, pd.Timestamp | None] = {}
+        for s in self.cfg.strategy.universe:
+            col = panel[s] if s in panel.columns else None
+            out[s] = col.last_valid_index() if col is not None else None
+        return out
 
     def _prices(self, panel: pd.DataFrame, bar) -> dict[str, float]:
         return {s: float(panel.at[bar, s]) for s in panel.columns if pd.notna(panel.at[bar, s])}

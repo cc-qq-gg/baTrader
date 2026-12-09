@@ -273,13 +273,20 @@ def validate_all(cfg: AppConfig, audit: AuditLog, *, now: datetime | None = None
     return report
 
 
-def load_panel(cfg: AppConfig, *, limit_ffill: int = 6) -> pd.DataFrame:
-    """加载各标的收盘价，按时间外连接并对短缺口前向填充。"""
+def load_panel(cfg: AppConfig, *, limit_ffill: int = 6,
+               last_times: dict[str, pd.Timestamp] | None = None) -> pd.DataFrame:
+    """加载各标的收盘价，按时间外连接并对短缺口前向填充。
+
+    last_times 非空时回填每个标的**填充前**的最后一根实际 bar：ffill 会把旧价
+    延续到更新的时间戳，单看 panel 无法判断某个标的其实已经掉队。
+    """
     closes = {}
     for symbol in cfg.strategy.universe:
         df = read_klines_csv(cfg.data.klines_path(symbol))
         if df.empty:
             continue
+        if last_times is not None:
+            last_times[symbol] = pd.Timestamp(df["candle_begin_time"].max())
         s = df.set_index("candle_begin_time")["close"].astype(float)
         s = s[~s.index.duplicated(keep="last")].sort_index()
         closes[symbol] = s

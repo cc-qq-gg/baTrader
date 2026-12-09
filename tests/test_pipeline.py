@@ -86,7 +86,7 @@ class _Client:
         return _Resp(self.payload)
 
 
-def _seed(cfg, rows: list[tuple[str, float]]):
+def _seed(cfg, rows: list[tuple[str, float]], symbol: str = "BTCUSDT"):
     df = pd.DataFrame(
         {
             "candle_begin_time": pd.to_datetime([r[0] for r in rows]),
@@ -97,7 +97,29 @@ def _seed(cfg, rows: list[tuple[str, float]]):
             "volume": 1.0,
         }
     )[COLUMNS]
-    atomic_write_csv(df, cfg.data.klines_path("BTCUSDT"))
+    atomic_write_csv(df, cfg.data.klines_path(symbol))
+
+
+def test_load_panel_last_times_ignore_ffill(tmp_path):
+    """ffill 会把滞后标的伪装成最新，last_times 必须回填填充前的真实末根。"""
+    (tmp_path / "config").mkdir()
+    path = tmp_path / "config" / "strategy.toml"
+    path.write_text(TOML.replace('universe = ["BTCUSDT"]', 'universe = ["BTCUSDT", "ETHUSDT"]'),
+                    encoding="utf-8")
+    cfg = load_config(path)
+    _seed(cfg, [("2026-12-02 16:00", 1.0), ("2026-12-02 20:00", 1.0),
+                ("2026-12-03 00:00", 2.0), ("2026-12-03 16:00", 3.0),
+                ("2026-12-03 20:00", 4.0)])
+    _seed(cfg, [("2026-12-02 16:00", 10.0), ("2026-12-02 20:00", 11.0),
+                ("2026-12-03 00:00", 12.0), ("2026-12-03 16:00", 13.0)], symbol="ETHUSDT")
+
+    lasts: dict[str, pd.Timestamp] = {}
+    panel = pipeline.load_panel(cfg, last_times=lasts)
+
+    assert pd.Timestamp(lasts["BTCUSDT"]) == pd.Timestamp("2026-12-03 20:00")
+    assert pd.Timestamp(lasts["ETHUSDT"]) == pd.Timestamp("2026-12-03 16:00")
+    assert panel.index[-1] == pd.Timestamp("2026-12-03 20:00")
+    assert panel.at[panel.index[-1], "ETHUSDT"] == 13.0, "面板本身仍按 ffill 补齐"
 
 
 def test_fetch_recent_appends_only_closed_new_bars(tmp_path):
