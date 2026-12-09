@@ -14,6 +14,7 @@ uv run batrader fetch             # Vision 归档 + 公共 REST 补最新已收�
 uv run batrader fetch --only-rest # 只补最新 bar（Vision 日包滞后时刷新看板用）
 uv run batrader validate          # 完整性校验（网格、缺口、OHLC、时效）
 uv run batrader backtest          # 跑 10bp/20bp 两档回测，落盘 data/backtest/
+uv run batrader build             # 手动合成一次：合并 live 交接的原始行情并重算页面产物
 uv run batrader signal            # 打印最后一根已收盘 bar 的信号
 uv run batrader web-passwd        # 生成看板口令哈希（首次 serve 前跑一次）
 uv run batrader web-cert          # 签发/查看看板自签证书（非回环监听时 serve 会自动签）
@@ -310,6 +311,13 @@ uv run batrader live-state            # 查看实盘本地状态 JSON
   延迟只退化为最多晚一根，不会把未收盘 bar 当收盘。合并本地 CSV 时若 API 少返回当前行，
   本地已收盘 bar 会补回，不丢数据。直连 REST 的 `fetch` 仍优先用 `closeTime < serverTime`
   精确过滤，`/time` 失败时同样退化为 drop-last。
+- **抓完异步合成页面数据**：live 的原始 OHLCV 与信号面板来自同一次请求；只有出现新 bar 时，
+  才把**未填充的原始行**写进 `data/state/build_handoff.json`，并 detached 起一次 `batrader build`
+  （`data/state/build.marker` 单飞，TTL 900s）。子进程把行**整文件合并**进 `data/klines/*.csv`
+  （同一时间戳取最新值，不因 REST 只返回尾部而砍掉历史；ffill 绝不写进归档），跑 `validate`，
+  只有校验通过且各标的末根对齐才重算 `data/backtest/result.json`，状态落
+  `data/state/build_status.json`。合并/校验/回测失败、子进程起不来都只写状态和审计，
+  绝不回传交易路径；需要人工补算时随时 `batrader build`。
 - **边界后唤醒**：调度器把下一次唤醒压到收盘边界后 20s（同时不超过 `poll_seconds`），
   只用于缩短成交延迟；正确性由 drop-last 保证。
 - **幂等下单**：`clientOrderId = bt + sha1(bar|symbol|side)[:24]`；重试/重启先按

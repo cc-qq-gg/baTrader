@@ -9,6 +9,7 @@ from pathlib import Path
 import pandas as pd
 
 from ..config import AppConfig
+from ..data import build
 from ..data.pipeline import load_panel
 from ..data.validate import interval_ms
 from ..logging_setup import AuditLog, utc_now_iso
@@ -54,6 +55,8 @@ class LiveEngine:
         self.notify_enabled = True
         # 由 _fetch_panel 回填：填充前的逐标的末根，注入 panel 时为 None
         self._raw_last: dict[str, pd.Timestamp | None] | None = None
+        # 由 _fetch_panel 回填：供页面归档的原始 OHLCV 帧（已剔除全局最新一根）
+        self._frames: dict[str, pd.DataFrame] | None = None
         self.symbol_last: dict[str, str | None] = {}
         self._broker = PaperBroker(
             cfg.execution.paper_capital,
@@ -112,6 +115,7 @@ class LiveEngine:
         injected = panel is not None
         if injected:
             self._raw_last = None
+            self._frames = None
         try:
             panel = panel if panel is not None else self._fetch_panel()
         except ExchangeError as exc:
@@ -567,14 +571,19 @@ class LiveEngine:
     def _fetch_panel(self) -> pd.DataFrame:
         if self.exchange is None:
             raise ExchangeError("缺少交易所客户端，无法获取行情")
-        recent = self.exchange.fetch_panel(
-            self.cfg.strategy.universe, limit=max(400, self.cfg.strategy.n * 3)
-        )
-        # 交易所每次最多只多给一根「进行中」的末行：丢弃它即得最后一根已收盘 bar，
-        # 不依赖任何时钟（钟差只退化为最多晚一根）。
-        dropped = recent.index[-1] if len(recent) else None
-        if dropped is not None:
-            recent = recent.iloc[:-1]
+        limit = max(400, self.cfg.strategy.n * 3)
+        fetch_frames = getattr(self.exchange, "fetch_panel_with_frames", None)
+        if callable(fetch_frames):
+            # 面板与原始帧来自同一次抓取：交易用前者，页面归档用后者
+            recent, frames, dropped = fetch_frames(self.cfg.strategy.universe, limit=limit)
+        else:
+            recent = self.exchange.fetch_panel(self.cfg.strategy.universe, limit=limit)
+            frames = None
+            # 交易所每次最多只多给一根「进行中」的末行：丢弃它即得最后一根已收盘 bar，
+            # 不依赖任何时钟（钟差只退化为最多晚一根）。
+            dropped = recent.index[-1] if len(recent) else None
+            if dropped is not None:
+                recent = recent.iloc[:-1]
         local_last: dict[str, pd.Timestamp] = {}
         try:
             local = load_panel(self.cfg, last_times=local_last)
@@ -591,6 +600,7 @@ class LiveEngine:
                     cands.append(pd.Timestamp(seen))
             raw[s] = max(cands) if cands else None
         self._raw_last = raw
+        self._frames = {s: f for s, f in (frames or {}).items() if f is not None and not f.empty} or None
         if local is None or local.empty:
             merged = recent
         else:
@@ -598,6 +608,12 @@ class LiveEngine:
             merged = merged[~merged.index.duplicated(keep="last")].sort_index()
         if dropped is not None:
             self._audit("fetch", "drop_last", bar=str(dropped), remaining=int(len(merged)))
+        if self._frames:
+            try:
+                build.after_fetch(self.cfg, self._frames, local_last=local_last,
+                                  dropped=dropped, audit=self.audit)
+            except Exception as exc:  # noqa: BLE001 —— 页面合成失败绝不能拖住交易
+                self._audit("build", "handoff_error", error=f"{type(exc).__name__}: {exc}")
         return merged
 
     def _clock(self) -> datetime:

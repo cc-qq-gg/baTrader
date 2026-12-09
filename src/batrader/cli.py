@@ -101,6 +101,20 @@ def cmd_backtest(args) -> int:
     return 0
 
 
+def cmd_build(args) -> int:
+    """手工触发一次 live 抓完后的合成：合并 CSV、校验、重算回测产物。"""
+    from .data import build as build_mod
+
+    cfg, logger, audit = _ctx(args)
+    status = build_mod.build_once(cfg, audit)
+    build_mod.write_status(cfg, status)
+    build_mod.clear_marker(cfg, os.getpid())
+    brief = {k: status.get(k) for k in ("status", "reason", "last", "bars", "total",
+                                        "missing", "unaligned", "error") if status.get(k)}
+    print(json.dumps(brief, ensure_ascii=False, default=str))
+    return 0 if status.get("status") in ("ok", "skipped") else 1
+
+
 def cmd_signal(args) -> int:
     cfg, logger, audit = _ctx(args)
     panel = load_panel(cfg)
@@ -464,6 +478,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     b = sub.add_parser("backtest", help="跑回测并落盘")
     b.set_defaults(func=cmd_backtest)
+
+    bd = sub.add_parser("build", help="合并 live 交接的原始行情并重算页面产物")
+    bd.set_defaults(func=cmd_build)
 
     s = sub.add_parser("signal", help="打印当前信号")
     s.set_defaults(func=cmd_signal)

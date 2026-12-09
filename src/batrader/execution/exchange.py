@@ -241,23 +241,62 @@ class BinanceExchange:
 
     # ---------- data ----------
 
-    def fetch_ohlcv_series(self, symbol: str, limit: int = 500) -> pd.Series:
+    def fetch_ohlcv_frame(self, symbol: str, limit: int = 500) -> pd.DataFrame:
+        """原始 OHLCV 帧（未丢弃进行中 bar）；合并落盘与信号面板共用同一次抓取。"""
         client = self._ensure_data()
         rows = self._retry(
             lambda: client.fetch_ohlcv(self.to_ccxt(symbol), self.cfg.strategy.interval, limit=limit),
             f"fetch_ohlcv:{symbol}",
         )
         if not rows:
+            return pd.DataFrame(columns=["candle_begin_time", "open", "high", "low", "close", "volume"])
+        frame = pd.DataFrame([r[:6] for r in rows],
+                             columns=["ts", "open", "high", "low", "close", "volume"])
+        frame["candle_begin_time"] = pd.to_datetime(frame["ts"], unit="ms", utc=True).dt.tz_localize(None)
+        for col in ("open", "high", "low", "close", "volume"):
+            frame[col] = pd.to_numeric(frame[col], errors="coerce").astype(float)
+        frame = frame.drop(columns=["ts"])
+        frame = frame.drop_duplicates(subset=["candle_begin_time"], keep="last")
+        return frame.sort_values("candle_begin_time").reset_index(drop=True)
+
+    def fetch_ohlcv_series(self, symbol: str, limit: int = 500) -> pd.Series:
+        frame = self.fetch_ohlcv_frame(symbol, limit=limit)
+        if frame.empty:
             return pd.Series(dtype="float64", name=symbol)
-        frame = pd.DataFrame([r[:6] for r in rows], columns=["ts", "open", "high", "low", "close", "volume"])
-        idx = pd.to_datetime(frame["ts"], unit="ms", utc=True).dt.tz_localize(None)
-        return pd.Series(frame["close"].astype(float).values, index=idx, name=symbol)
+        return pd.Series(frame["close"].to_numpy(),
+                         index=pd.DatetimeIndex(frame["candle_begin_time"]), name=symbol)
 
     def fetch_panel(self, symbols: list[str], limit: int = 500) -> pd.DataFrame:
         series = [self.fetch_ohlcv_series(s, limit=limit) for s in symbols]
         panel = pd.concat(series, axis=1).sort_index()
         panel = panel[~panel.index.duplicated(keep="last")]
         return panel
+
+    def fetch_panel_with_frames(
+        self, symbols: list[str], limit: int = 500
+    ) -> tuple[pd.DataFrame, dict[str, pd.DataFrame], pd.Timestamp | None]:
+        """收盘面板 + 逐标的原始帧：只丢全局最新一根，落后标的的已收盘 bar 不跟着丢。
+
+        返回 (panel, frames, dropped)。panel 与 frames 都已剔除 dropped；调用方
+        无需再判断收盘。frames 保留 OHLCV，供抓取结束后落盘归档。
+        """
+        frames = {s: self.fetch_ohlcv_frame(s, limit=limit) for s in symbols}
+        nonempty = [f for f in frames.values() if not f.empty]
+        if not nonempty:
+            return pd.DataFrame(), frames, None
+        times = pd.Index(sorted({t for f in nonempty for t in f["candle_begin_time"]}))
+        dropped = pd.Timestamp(times[-1])
+        closed = {s: f[f["candle_begin_time"] < dropped].reset_index(drop=True)
+                  for s, f in frames.items()}
+        series = []
+        for symbol, frame in closed.items():
+            if frame.empty:
+                continue
+            series.append(frame.set_index("candle_begin_time")["close"].rename(symbol))
+        panel = pd.concat(series, axis=1).sort_index() if series else pd.DataFrame()
+        if not panel.empty:
+            panel = panel[~panel.index.duplicated(keep="last")]
+        return panel, closed, dropped
 
     def server_now(self) -> datetime:
         """交易所服务器时间（UTC naive）。本地时钟可能快于交易所，收盘判定必须用它。"""
