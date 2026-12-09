@@ -22,7 +22,7 @@ from .execution.live import LiveEngine
 from .execution.scheduler import run_loop
 from .execution.state import StateCorrupt
 from .logging_setup import AuditLog, setup_app_logger
-from .notify import mail, outbox
+from .notify import hooks, mail, outbox
 from .strategy.backtest import run_and_save
 from .strategy.momentum import compute_momentum, compute_weights, momentum_snapshot
 
@@ -164,16 +164,29 @@ def cmd_paper(args) -> int:
 def cmd_live(args) -> int:
     cfg, logger, audit = _ctx(args)
     secrets = load_secrets()
+    has_keys = has_binance_credentials(secrets)
+    # 缺密钥只关交易：live 同时是唯一的数据抓取者，整个进程罢工页面就永远停更
+    data_only = not args.dry_run and not has_keys
     testnet = False if args.mainnet else cfg.execution.testnet
-    if not testnet and os.environ.get("BATRADER_ALLOW_MAINNET") != "1":
+    if data_only and cfg.execution.require_keys:
+        raise ConfigError("未配置 Binance 密钥且 require_keys=true：补齐 config/secrets.toml 后重启")
+    if not data_only and not args.dry_run and not testnet and os.environ.get("BATRADER_ALLOW_MAINNET") != "1":
         raise ConfigError("主网实盘需设置 BATRADER_ALLOW_MAINNET=1 显式确认")
-    if not args.dry_run and not has_binance_credentials(secrets):
-        raise ConfigError("未配置 Binance 密钥：复制 config/secrets.example.toml 为 config/secrets.toml 后填入")
     if args.dry_run and (args.sync or args.reconcile):
         raise ConfigError("dry-run 不访问账户，--sync/--reconcile 需要真实密钥")
+    if data_only and (args.sync or args.reconcile):
+        raise ConfigError("未配置 Binance 密钥：--sync/--reconcile 需要交易账户")
+    if data_only and args.reset:
+        raise ConfigError("未配置 Binance 密钥：--reset 会删除实盘状态，数据模式不允许")
 
-    exchange = BinanceExchange(cfg, secrets, audit, testnet=testnet, dry_run=args.dry_run)
-    engine = LiveEngine(cfg, exchange, audit, dry_run=args.dry_run)
+    exchange = BinanceExchange(cfg, secrets, audit, testnet=testnet,
+                               dry_run=args.dry_run or data_only)
+    engine = LiveEngine(cfg, exchange, audit, dry_run=args.dry_run, data_only=data_only)
+    if data_only:
+        audit.event("execution", "data_only", reason="missing_binance_credentials")
+        hooks.alert(cfg, mode=engine.notify_mode, reason="data_only",
+                    detail="未配置 Binance 密钥：本次只拉取公共行情供交易引擎与页面使用，"
+                           "不触发任何交易；配置 config/secrets.toml 后重启即可恢复")
 
     if args.reset:
         engine.reset()

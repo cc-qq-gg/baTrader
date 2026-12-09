@@ -89,6 +89,8 @@ class ExecutionConfig:
     live_fee_buffer: float = 0.002
     live_max_clock_skew_seconds: float = 5.0
     data_api_base: str = "https://data-api.binance.vision"
+    # 缺密钥时默认只关交易、照常拉行情；true 则坚持拒绝启动（老部署的显式保险）
+    require_keys: bool = False
 
     def __post_init__(self) -> None:
         if self.mode not in ("paper", "live"):
@@ -223,6 +225,7 @@ def load_config(path: str | Path | None = None) -> AppConfig:
             live_fee_buffer=float(ex.get("live_fee_buffer", 0.002)),
             live_max_clock_skew_seconds=float(ex.get("live_max_clock_skew_seconds", 5.0)),
             data_api_base=ex.get("data_api_base", "https://data-api.binance.vision"),
+            require_keys=bool(ex.get("require_keys", False)),
         ),
         web=WebConfig(
             host=wb.get("host", "127.0.0.1"),

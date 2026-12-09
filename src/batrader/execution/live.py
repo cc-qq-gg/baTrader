@@ -31,11 +31,13 @@ class LiveEngine:
         audit: AuditLog | None = None,
         *,
         dry_run: bool = False,
+        data_only: bool = False,
     ):
         self.cfg = cfg
         self.audit = audit
         self.exchange = exchange
         self.dry_run = dry_run
+        self.data_only = data_only
         suffix = ".dryrun" if dry_run else ""
         self.state_path = Path(cfg.data.state_dir) / f"live_state{suffix}.json"
         self.journal_path = Path(cfg.data.state_dir) / f"live_journal{suffix}.jsonl"
@@ -45,7 +47,10 @@ class LiveEngine:
         self.lock_kind = "live-dryrun" if dry_run else "live"
         self.quote = cfg.execution.quote_currency
         # 邮件前缀：跑 live 命令时即使配置仍写 paper，告警也必须标实盘，否则会被读成纸面账户
-        self.notify_mode = "纸面演练" if dry_run else "live"
+        if data_only:
+            self.notify_mode = "数据模式"
+        else:
+            self.notify_mode = "纸面演练" if dry_run else "live"
         self.notify_enabled = True
         # 由 _fetch_panel 回填：填充前的逐标的末根，注入 panel 时为 None
         self._raw_last: dict[str, pd.Timestamp | None] | None = None
@@ -124,6 +129,11 @@ class LiveEngine:
         if panel.empty:
             self._alert("no_closed_bar", f"截至 {now:%Y-%m-%d %H:%M} 没有已收盘的 bar，本次不调仓")
             return StepResult(skipped=True, reason="no_closed_bar")
+
+        if self.data_only:
+            # 没有交易密钥：行情照抓，但状态、信号、下单一步都不进入，绝不产生纸面成交
+            self._audit("execution", "data_only", last_bar=str(panel.index[-1]), bars=int(len(panel)))
+            return StepResult(skipped=True, reason="data_only")
 
         last_bar = panel.index[-1]
         close_at = last_bar.to_pydatetime() + timedelta(milliseconds=interval_ms(self.cfg.strategy.interval))

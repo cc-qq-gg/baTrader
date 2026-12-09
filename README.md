@@ -285,7 +285,10 @@ uv run batrader live-state            # 查看实盘本地状态 JSON
 
 - **默认 testnet**：`execution.testnet = true`。主网必须显式 `--mainnet` 且设置
   `BATRADER_ALLOW_MAINNET=1`，否则拒绝启动。
-- **密钥分离**：`config/secrets.toml` 不入库；缺密钥时非 dry-run 直接报配置错误。
+- **缺密钥只关交易**：`config/secrets.toml` 不入库；非 dry-run 且没有密钥时自动进入
+  **数据模式**——公共行情照常抓取（`live` 是唯一的数据来源），状态/信号/下单一步都不进入，
+  heartbeat 标记 `data_only`，启动告警一次。需要老行为（没密钥就拒绝启动）时显式写
+  `execution.require_keys = true`；数据模式同样拒绝 `--sync/--reconcile/--reset`。
 - **单实例独占**：`live`/`paper` 的循环和单步都先抢 `data/state/{kind}.lock`
   （flock；`kind` = `paper` / `live` / `live-dryrun`，各写各的 state，所以能并存）。
   抢不到就以**退出码 3** 退出并写明占用者的 pid：pm2 autorestart 与新进程短暂重叠、
@@ -449,6 +452,7 @@ dry_run = false       # 置 true = 演练：一封都不出网，MIME 原文落 
 ```
 
 L1 回测与 L2 纸面不需要 Binance 密钥；L3 实盘（含 testnet）才读取。当前默认 `mode = "paper"`。
+实盘缺密钥时自动进入数据模式：只抓公共行情、绝不交易（`execution.require_keys = true` 可恢复"没密钥就拒绝启动"）。
 `[email]` 缺失或留着 `REPLACE_ME` 时发信整体关闭，引擎只在 `logs/mail.log` 记 `skipped_no_config`。
 
 ## 路线

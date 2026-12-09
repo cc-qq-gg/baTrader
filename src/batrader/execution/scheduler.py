@@ -58,10 +58,15 @@ def run_loop(engine: PaperEngine, audit: AuditLog, *, poll_seconds: int = 300,
             res = None
             try:
                 res = engine.step()
-                status = "error" if res.reason and res.reason.startswith(
+                if res.reason and res.reason.startswith("data_only"):
+                    status = "data_only"
+                elif res.reason and res.reason.startswith(
                     ("stale_data", "stale_live_data", "symbol_not_ready", "no_data",
                      "reconcile_drift", "exchange_")
-                ) else "ok"
+                ):
+                    status = "error"
+                else:
+                    status = "ok"
                 audit.event("scheduler", "tick", **res.to_dict(), elapsed=round(time.time() - started, 3))
             except Exception as exc:  # 调度器不能因单次异常退出
                 status = "exception"
@@ -69,7 +74,7 @@ def run_loop(engine: PaperEngine, audit: AuditLog, *, poll_seconds: int = 300,
                 detail = f"tick 异常: {exc!r}"
             else:
                 detail = res.reason or ""
-            if status != "ok":
+            if status not in ("ok", "data_only"):
                 # 沉默会被读成「没有信号」：tick 判为异常就要主动报，冷却在 hooks 里按原因去重
                 hooks.alert(
                     engine.cfg, mode=getattr(engine, "notify_mode", engine.cfg.execution.mode),

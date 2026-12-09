@@ -28,6 +28,8 @@ REASON_TEXT = {
     "kill_switch": ("已停机", "停机开关生效，暂停调仓，持仓不变", "`batrader resume` 解除；确认要动手前先 `batrader state`"),
     "no_data": ("行情为空", "本地与交易所都没有可用 K 线，无法生成信号", "`batrader fetch` 补数据；仍为空查 data-api.binance.vision 连通性"),
     "no_closed_bar": ("没有已收盘 bar", "当前 bar 还在进行中，本次不调仓", "等下一根 bar 收盘即可，无需处理"),
+    "data_only": ("数据模式", "未配置交易密钥，只拉取公共行情，不触发任何交易",
+                  "配置 config/secrets.toml 的 Binance 密钥后重启，即恢复正常交易"),
     "stale_data": ("纸面数据过期", "本地 K 线落后超过阈值，本次不撮合", "`batrader fetch` 后重跑；持续过期查本机时钟与网络"),
     "stale_live_data": ("数据过期", "末根已收盘 bar 超过实盘时效阈值，本轮不调仓", "`batrader fetch` 后重跑；持续过期查 data-api.binance.vision 连通性"),
     "exchange_panel_error": ("行情接口异常", "交易所行情取不到，已退回本地面板估值", "查 api.binance.com 连通性；只影响估值，不影响信号口径"),
