@@ -2,8 +2,8 @@
 
 Binance 现货动量轮动策略的自动化回测与执行系统（独立项目）。
 
-策略：4h K 线，`px_ma` 动量 = `close / SMA(120) - 1`；只持动量排名第 1 的标的，
-动量 > 5% 才开仓、动量 < 0% 或失去第 1 名即平仓；不满足条件时 100% 持 USDT。
+策略：BTC/ETH/SOL 三币种 6h K 线，`px_ma` 动量 = `close / SMA(150) - 1`；只持动量排名第 1 的标的，
+动量 > 8% 才开仓、动量 < 5% 或失去第 1 名即平仓；不满足条件时 100% 持 USDT。
 
 ## 快速开始
 
@@ -35,7 +35,7 @@ uv run batrader account           # 账户体检（只读，异常发邮件；�
 - **指标卡**：默认收起（`<details>`），摘要行给 CAGR / 回撤 / Sharpe；展开看区间收益、
   Calmar、交易段、胜率、平均持有等。
 - **交互净值图**：lightweight-charts（`static/vendor/`，随仓库分发，不走 CDN）；
-  10bp / 20bp 策略净值 + 四个币种（区间起点归一）同图，主图对数价格轴，十字光标浮层。
+  10bp / 20bp 策略净值 + 策略币种（区间起点归一）同图，主图对数价格轴，十字光标浮层。
   切区间后从区间起点重新归一；顶部固定显示当前持仓（按最新收盘 bar 的权重）。
 - **回撤附图**：图下方第二个 pane 固定 100px，画 10bp 净值回撤（线性轴、红色填充），
   与主图共享时间轴和十字光标。
@@ -60,6 +60,33 @@ uv run batrader account           # 账户体检（只读，异常发邮件；�
 - **年度收益**：右侧年度条，点年份展开该年交易段（入场/出场/标的/持有/收益）。
 - **保留**：当前信号（动量排行条 + 目标仓位）、纸面账户、实盘账户（待确认订单、
   对账漂移）、数据健康与审计流水。
+
+### 纯前端回测
+
+看板内置「纯前端回测」卡片：不回传后端计算，浏览器本地完成选币种、周期、N、开/平仓阈值、
+Top K 的全量回测（10bp / 20bp 双口径），默认载入当前 `config/strategy.toml` 策略，下拉另附
+五个预设参数（6h 150/5/3、6h 150/10/5、1d 40/8/0、1d 40/8/-1、1d 40/5/3），改任意字段自动切「自定义」。
+
+- **拉取体积**：`GET /api/backtest-data?interval=` 返回 BTRD v1 二进制（小端头 + 标的 ASCII 名 +
+uint32 UTC 秒时间轴 + 按标的 float64 收盘价列，8 字节对齐，缺失 NaN）：6h 全量 9,065 根 3 标的
+约 254KB，12h 约 127KB，1d 约 64KB；12h / 1d 由 6h 归档按 UTC 桶无损聚合（桶内最后一根收盘）。
+  `GZipMiddleware` 压缩后更小，响应头带 `X-Backtest-Rows` / `X-Backtest-Interval-Ms`。
+- **缓存与校验**：强 ETag（CSV 文件 mtime+size+interval 派生）+ `Cache-Control: no-cache` +
+  `Last-Modified`，支持 `If-None-Match` / `If-Modified-Since` → 304 空响应。前端按 内存 →
+  IndexedDB（`batrader-backtest/series`，存原始 BTRD buffer/ETag/字节数/行数）→ 网络 顺序取数，
+  缓存命中即刻本地回测并后台用 `If-None-Match` 校验：304 标记「已校验 304」，200 更新缓存并静默
+  重算；同时按 `interval|etag|币种|起点` 缓存构建好的价格面板（LRU 32），切参数毫秒级重算。
+- **引擎**：`static/backtest.js` 纯 JS（Float64Array + Kahan 滑窗 SMA/动量 + 逐行滞回 +
+  O(rows) 收益/换手/回撤/年度/样本外指标 + canvas 对数净值图），与 Python 回测口径一致。
+- **形式化验收**：`scripts/verify_web_backtest.py`（可加 `--config` / `--out`）用 Node 执行真实 JS 引擎，
+  按当前默认 + 五个预设 × 双成本 + 单/双币 + top_k + N + 6h/12h/1d 共 19 组合逐 bar 对拍：
+  权重 float64 字节完全相等、净值最大相对误差 0、指标最大相对误差 ~1e-13、年度误差 0；
+  结果落 `data/backtest/frontend_verify.json`，`tests/test_web_backtest.py` 在 pytest 中复跑合成数据对拍
+  并校验 BTRD 布局、12h/1d 聚合、ETag/304/gzip、预设与页面注入。
+
+```bash
+uv run python scripts/verify_web_backtest.py --out data/backtest/frontend_verify.json
+```
 
 ### 登录与锁定
 
@@ -150,9 +177,8 @@ uv run batrader resume              # 解除停机
   调度掉线/从未心跳、tick 异常、数据合成 `blocked|error`（周期不匹配会给清理/重抓提示）、
   结果冻结、以及**结果由旧策略参数生成**（`result_stale_config`）都会直接写出来。
 
-纸面撮合按成交额逐笔收费，与回测的 `Σ|Δw|` 口径存在二阶差异；
-真实数据 6.2 年全量回放与 10bp 回测终值相差约 +0.03%（5,784,956 vs 5,783,113，初始 10,000），
-属于费用扣减顺序差异，不是策略逻辑差异。
+纸面撮合按成交额逐笔收费，与回测的 `Σ|Δw|` 口径存在二阶差异（费用扣减顺序不同），
+不是策略逻辑差异。
 
 ## 邮件告警
 
@@ -175,7 +201,7 @@ uv run batrader resume              # 解除停机
   `python -m batrader.notify.outbox <config>` 子进程排空。`hooks.Batch` 是一次 step 的攒批器，
   跨多根 bar 补跑时合成一封，不会让一次停机变成 N 封信。
 
-**为什么不让引擎直接发信**：最坏 3×15s 超时 + 退避 ≈ 50s，会吃掉 4h 调仓窗口。
+**为什么不让引擎直接发信**：最坏 3×15s 超时 + 退避 ≈ 50s，会吃掉 6h 调仓窗口。
 现在交易路径上只有一次本地写文件 + 一次 `Popen`，实测 **≈3ms/封**（含 64KB journal 尾读），
 一次 step 只落一封 → 相对 141ms 的纸面 step 约 +3%，SMTP 的延迟与重试全部挡在子进程里；
 `outbox/drainer.json` 保证同时只有一个排空进程。
@@ -184,8 +210,8 @@ uv run batrader resume              # 解除停机
 
 | 类别 | 主题样式 | 内容 |
 | --- | --- | --- |
-| 成交（做重） | `纸面 4h 成交 UNI→USDT -11.83% · 11-05 12:00 · 滑点 6.0bp` | 结论 / 依据（N 根动量排名、开平仓线）/ 成交明细（成交价 vs 信号 bar 收盘价、滑点、费用、下单延迟）/ 最近十笔费后对比 + 持仓中浮盈 / 累计磨损 / 参数 |
-| 换仓信号（兜底） | `实盘 4h 换仓信号 BTC→ETH · 12-05 12:00（未成交）` | 只在目标变了却没成交时发，≤5 行：结论 / 动量 / 原因 / 处理 |
+| 成交（做重） | `纸面 6h 成交 SOL→USDT -11.83% · 12-05 12:00 · 滑点 6.0bp` | 结论 / 依据（N 根动量排名、开平仓线）/ 成交明细（成交价 vs 信号 bar 收盘价、滑点、费用、下单延迟）/ 最近十笔费后对比 + 持仓中浮盈 / 累计磨损 / 参数 |
+| 换仓信号（兜底） | `实盘 6h 换仓信号 BTC→ETH · 12-05 12:00（未成交）` | 只在目标变了却没成交时发，≤5 行：结论 / 动量 / 原因 / 处理 |
 | 风险/异常 | `实盘 告警 数据过期 · 12-05 12:00` | ≤5 行：结论 / 详情 / 处理（可直接复制的命令）/ 内部码 |
 
 有成交就只发成交信（信号依据写在同一封里），没成交才兜一封简版信号信。
@@ -334,10 +360,16 @@ uv run batrader live-state            # 查看实盘本地状态 JSON
 - **边界后唤醒**：调度器把下一次唤醒压到收盘边界后 20s（同时不超过 `poll_seconds`），
   只用于缩短成交延迟；正确性由 drop-last 保证。
 - **幂等下单**：`clientOrderId = bt + sha1(bar|symbol|side)[:24]`；重试/重启先按
-  clientOrderId 查回已有订单，不重复下单。
+  clientOrderId 查回已有订单（`fetch_order` 必须带 `origClientOrderId`，否则会被当成
+  `orderId` 解析），不重复下单。
 - **成交确认与部分成交**：市价单轮询至 `closed` 或 `live_order_timeout_seconds`；
   未确认订单写入状态 `pending_orders`，`last_bar` 不推进，下一轮按 clientOrderId 恢复。
+  超过 `live_pending_timeout_seconds`（从 bar 收盘算起，默认 900s）仍未查清则放弃、
+  告警 `order_unconfirmed` 并跳过该 bar，避免一笔查不回来的单把引擎永久卡死；
   页面会提示待确认订单，禁止手工重复下单。
+- **错误分流**：官方明确「没到撮合引擎 / 余额不足 / 过滤器失败」（如 `-1013`、`-2010`）
+  直接拒单并跳过该 bar，不进待确认；`-1006`/`-1007` 这类 execution status unknown
+  才进待确认。
 - **交易规则取整**：按交易所 `stepSize / minQty / minNotional` 向下取整，过小调仓跳过
   （`min_qty / min_notional / dust` 审计），买入预留 `live_fee_buffer`。
 - **启动/每轮对账**：交易所余额与本地 `cash/positions/equity` 逐项比对；权益或持仓漂移
@@ -395,9 +427,8 @@ pm2 status
 - 实盘状态与纸面状态分文件：`data/state/live_state.json` 与 `paper_state.json`，
   dry-run 再用 `live_state.dryrun.json`，互不覆盖。
 - 未接入：止损/风控覆盖层、多账户、订单簿/限价单、Web 手动下单。
-- 与 bigA 的卡片口径不同：卡片是 OKX 5m 重采样，本项目是 Binance 4h。
-  量级与行为应一致（10bp：约 578× / CAGR 180% / MDD −59% / OOS 2.9×），
-  但不应逐位对比。
+- 与 bigA 的卡片口径不同：卡片是 OKX 5m 重采样，本项目是 Binance 6h（三币种 px_ma150）。
+  参数与数据源均不同，不应逐位对比。
 
 数据全部落为 CSV：原始归档在 `data/raw/`，合并后的 K 线在 `data/klines/`，
 每个标的配一份 `data/manifests/*.json`（行数、首末时间、sha256、缺口）。
@@ -430,7 +461,11 @@ src/batrader/
   notify/ledger.py          journal 尾块腿配对：最近十笔费后、持有根数、累计磨损
   notify/letters.py         信件正文：主题结论 + 纯文本全角对齐 + 480px HTML + 告警文案表
   notify/hooks.py           触发点与 step 级攒批（一次 step 一封成交信），把事件翻译成信件
-  web/app.py + templates/   本地看板（标准页 + /api/momentum 数据接口）
+  web/app.py + templates/   本地看板（标准页 + /api/momentum、/api/backtest-data 接口）
+  web/feed.py               BTRD v1 二进制回测数据供给（6h/12h/1d 无损聚合、ETag 缓存）
+  web/presets.py            前端回测五个预设参数
+  web/static/backtest.js    纯 JS 回测引擎（与 Python 引擎形式化对拍）
+  web/static/backtest_ui.js 前端回测交互（IndexedDB/内存缓存、后台 304 校验、图表）
   web/static/vendor/        lightweight-charts 静态分发
   cli.py                    命令行入口
 tests/                      pytest（信号/回测/校验/解析/页面）
@@ -441,9 +476,9 @@ tests/                      pytest（信号/回测/校验/解析/页面）
 每个环节都写 JSONL（`logs/audit-YYYYMMDD.jsonl`，含 `run_id` 与递增 `seq`）：
 `fetch`（start/progress/done）、`clean`（merged）、`validate`（result）、
 `signal`（panel_ready/backtest_done/snapshot/bar_decision/**bar_snapshot**）、
-`order`（**submitted**/fill/pending/pending_unresolved/recovered_fill/rejected/skip/unknown）、
-`reconcile`（ok/drift/state_ok/sync）、`execution`（bootstrap/skip/reset/catchup_trim/live_skip_bars/**state_recovered**）、
-`exchange`（client_ready/order_created/order_settled/order_timeout/order_retry/retry/panel_error）、
+`order`（**submitted**/fill/pending/pending_unresolved/pending_absent/pending_abandoned/recovered_fill/rejected/skip/unknown/bar_skipped）、
+`reconcile`（ok/drift/state_ok/sync）、`execution`（bootstrap/skip/reset/catchup_trim/live_skip_bars/bar_abandoned/**state_recovered**）、
+`exchange`（client_ready/order_created/order_recovered/order_settled/order_timeout/order_retry/retry/panel_error）、
 `scheduler`（start/tick/stop/error）。
 `bar_snapshot` 每根已处理 bar 都写，含全标的动量、排名、权重、目标与开平阈值，用于盘后复盘。
 应用日志在 `logs/batrader.log`（滚动 5×5MB）。
@@ -478,7 +513,7 @@ L1 回测与 L2 纸面不需要 Binance 密钥；L3 实盘（含 testnet）才�
 
 ## 路线
 
-- **L2（已完成）**：纸面执行器 + 4h 调度 + 状态机 + 幂等 + 对账 + kill switch。
+- **L2（已完成）**：纸面执行器 + 按配置周期调度（当前 6h）+ 状态机 + 幂等 + 对账 + kill switch。
 - **L3（已完成）**：ccxt 实盘适配、交易规则取整、重试与幂等 clientOrderId、
   部分成交恢复、余额对账与漂移拦截、testnet 默认与主网显式确认、dry-run 演练。
 - **L3.5（已完成）**：调仓/成交/风险三类邮件告警，发信走 outbox + 独立子进程，不吃交易路径。
