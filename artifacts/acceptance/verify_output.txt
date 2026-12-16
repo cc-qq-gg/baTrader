@@ -1,0 +1,22 @@
+形式化对拍：19/19 通过，all_pass=True，JS 总耗时 568.2ms
+权重全等=True，nav 最大相对误差=0.000e+00，指标最大相对误差=1.050e-13，年度最大绝对误差=0.000e+00
+  [OK ] default_10bp             bars=9065  js= 64.73ms nav=0.00e+00 met=4.41e-14 yr=0.00e+00 w_exact=True
+  [OK ] default_20bp             bars=9065  js= 32.48ms nav=0.00e+00 met=6.46e-14 yr=0.00e+00 w_exact=True
+  [OK ] preset_6h_150_5_3_10bp   bars=9065  js= 24.61ms nav=0.00e+00 met=2.21e-14 yr=0.00e+00 w_exact=True
+  [OK ] preset_6h_150_5_3_20bp   bars=9065  js= 21.23ms nav=0.00e+00 met=8.42e-14 yr=0.00e+00 w_exact=True
+  [OK ] preset_6h_150_10_5_10bp  bars=9065  js= 26.96ms nav=0.00e+00 met=5.11e-14 yr=0.00e+00 w_exact=True
+  [OK ] preset_6h_150_10_5_20bp  bars=9065  js= 32.28ms nav=0.00e+00 met=7.14e-14 yr=0.00e+00 w_exact=True
+  [OK ] preset_1d_40_8_0_10bp    bars=2267  js=  6.78ms nav=0.00e+00 met=1.50e-14 yr=0.00e+00 w_exact=True
+  [OK ] preset_1d_40_8_0_20bp    bars=2267  js= 12.65ms nav=0.00e+00 met=2.34e-14 yr=0.00e+00 w_exact=True
+  [OK ] preset_1d_40_8_m1_10bp   bars=2267  js=  6.74ms nav=0.00e+00 met=3.89e-15 yr=0.00e+00 w_exact=True
+  [OK ] preset_1d_40_8_m1_20bp   bars=2267  js=  9.25ms nav=0.00e+00 met=9.40e-15 yr=0.00e+00 w_exact=True
+  [OK ] preset_1d_40_5_3_10bp    bars=2267  js=  3.22ms nav=0.00e+00 met=2.45e-14 yr=0.00e+00 w_exact=True
+  [OK ] preset_1d_40_5_3_20bp    bars=2267  js=  5.52ms nav=0.00e+00 met=1.40e-14 yr=0.00e+00 w_exact=True
+  [OK ] single_BTC               bars=9065  js=  9.73ms nav=0.00e+00 met=1.05e-13 yr=0.00e+00 w_exact=True
+  [OK ] pair_ETH_SOL             bars=9065  js= 11.01ms nav=0.00e+00 met=5.40e-14 yr=0.00e+00 w_exact=True
+  [OK ] pair_BTC_SOL             bars=9065  js= 14.57ms nav=0.00e+00 met=9.25e-14 yr=0.00e+00 w_exact=True
+  [OK ] top2_6h                  bars=9065  js= 24.78ms nav=0.00e+00 met=3.98e-14 yr=0.00e+00 w_exact=True
+  [OK ] n50_6h                   bars=9065  js= 32.93ms nav=0.00e+00 met=8.54e-14 yr=0.00e+00 w_exact=True
+  [OK ] n150_12h                 bars=4533  js= 16.70ms nav=0.00e+00 met=1.37e-14 yr=0.00e+00 w_exact=True
+  [OK ] preset_1d_top2           bars=2267  js=  4.62ms nav=0.00e+00 met=3.33e-15 yr=0.00e+00 w_exact=True
+结果写入 data/backtest/frontend_verify.json

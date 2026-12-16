@@ -1,0 +1,13 @@
+HTTP/1.1 200 OK
+date: Tue, 15 Dec 2026 09:17:50 GMT
+server: uvicorn
+etag: "b0be359415c556975ca5"
+cache-control: no-cache
+last-modified: Tue, 15 Dec 2026 08:42:01 GMT
+x-backtest-rows: 9065
+x-backtest-interval-ms: 21600000
+content-length: 122913
+content-type: application/octet-stream
+vary: Accept-Encoding
+content-encoding: gzip
+
