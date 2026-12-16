@@ -4,7 +4,7 @@ from datetime import datetime
 
 import pandas as pd
 
-from batrader.data.validate import validate_klines
+from batrader.data.validate import interval_ms, validate_klines
 
 
 def _df(periods=6, start="2024-01-01", freq="4h") -> pd.DataFrame:
@@ -74,3 +74,13 @@ def test_empty():
     r = validate_klines(pd.DataFrame(), "4h", now=NOW)
     assert not r["ok"]
     assert r["issues"][0]["code"] == "empty"
+
+
+def test_six_hour_and_derived_intervals_supported():
+    assert interval_ms("6h") == 6 * 60 * 60_000
+    assert interval_ms("8h") == 8 * 60 * 60_000
+    assert interval_ms("12h") == 12 * 60 * 60_000
+    df = _df(periods=5, freq="6h")
+    r = validate_klines(df, "6h", now=datetime(2024, 1, 2, 2, 0), max_staleness_hours=9)
+    assert r["ok"]
+    assert not any(i["code"] == "wrong_mode_interval" for i in r["issues"])

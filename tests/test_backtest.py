@@ -88,3 +88,10 @@ def test_weight_shift_avoids_lookahead(monkeypatch, cfg):
     r = bt.run_backtest(panel, cfg, cost_bps=0.0)
     assert r.nav.iloc[0] == pytest.approx(1.0)  # bar0 无收益
     assert r.nav.iloc[1] == pytest.approx(1.10)
+
+
+def test_bars_per_year_covers_six_hour_and_derived():
+    assert bt.BARS_PER_YEAR["6h"] == 4 * 365
+    assert bt.BARS_PER_YEAR["8h"] == 3 * 365
+    assert bt.BARS_PER_YEAR["12h"] == 2 * 365
+    assert bt.BARS_PER_YEAR["4h"] == 6 * 365

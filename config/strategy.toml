@@ -1,13 +1,13 @@
 # 策略与运行时配置。密钥不放在这里，见 config/secrets.example.toml。
 
 [strategy]
-name = "top1_pxma120"
-universe = ["BTCUSDT", "ETHUSDT", "SOLUSDT", "UNIUSDT"]
-interval = "4h"
+name = "top1_pxma150_6h"
+universe = ["BTCUSDT", "ETHUSDT", "SOLUSDT"]
+interval = "6h"
 momentum = "px_ma"          # px_ma | ret
-n = 120                     # 120 根 4h = 20 天
-entry = 0.05                # 动量 > 5% 才开仓
-exit = 0.0                  # 动量 < 0% 才平仓
+n = 150                     # 150 根 6h = 37.5 天
+entry = 0.08                # 动量 > 8% 才开仓
+exit = 0.05                 # 动量 < 5% 才平仓
 top_k = 1
 cost_bps = 10.0             # 主口径：Binance 现货普通 taker 10bp
 cost_bps_stress = 20.0      # 压力档：OKX / 滑点

@@ -22,6 +22,9 @@ from .momentum import compute_momentum, compute_weights, momentum_snapshot
 BARS_PER_YEAR = {
     "1h": 24 * 365,
     "4h": 6 * 365,
+    "6h": 4 * 365,
+    "8h": 3 * 365,
+    "12h": 2 * 365,
     "1d": 365,
 }
 
@@ -168,7 +171,7 @@ def run_backtest(panel: pd.DataFrame, cfg: StrategyConfig, *, cost_bps: float | 
     if not oos_nav.empty:
         oos_nav = oos_nav / oos_nav.iloc[0]
     oos = _window_metrics(oos_nav, cfg.interval) if len(oos_nav) > 1 else {}
-    years = max((nav.index[-1] - nav.index[0]).days / 365.25, 1e-9)
+    years = max((nav.index[-1] - nav.index[0]).total_seconds() / (365.25 * 86400), 1e-9)
     metrics = {
         **full,
         "bars": int(len(nav)),
@@ -228,7 +231,7 @@ def run_and_save(cfg: AppConfig, panel: pd.DataFrame, *, save: bool = True) -> d
             "oos_start": cfg.strategy.oos_start,
         },
         "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-        "data_source": "Binance Vision 现货 K 线（4h）",
+        "data_source": f"Binance Vision 现货 K 线（{cfg.strategy.interval}）",
         "main": {**main.metrics, "yearly": main.yearly, "trade_stats": main.trade_stats},
         "stress": {**stress.metrics, "yearly": stress.yearly, "trade_stats": stress.trade_stats},
         "nav": _nav_points(main.nav),
