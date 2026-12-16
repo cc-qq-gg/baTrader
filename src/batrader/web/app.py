@@ -201,21 +201,31 @@ def health_snapshot(cfg: AppConfig, *, result: dict | None = None) -> dict:
     problems: list[str] = []
     messages: list[str] = []
 
-    # live 写 heartbeat-live*.json，纸面写 heartbeat.json：按运行模式先找对应的那个，
-    # 否则实盘部署会被误判成「从未心跳」
-    names = (("heartbeat-live.json", "heartbeat.json", "heartbeat-live.dryrun.json")
-             if str(cfg.execution.mode) == "live"
-             else ("heartbeat.json", "heartbeat-live.json", "heartbeat-live.dryrun.json"))
-    beat_name = next((n for n in names if (Path(cfg.data.state_dir) / n).exists()), None)
-    raw_beat = read_json(Path(cfg.data.state_dir) / beat_name, default=None) if beat_name else None
+    # live 写 heartbeat-live*.json，纸面写 heartbeat.json：多份并存时以 ts 最新的一份为准。
+    # 只按 mode/文件名挑会踩到遗留的旧文件（如配置仍是 paper，但部署跑的是 live --loop），
+    # 看板会拿几个月前的纸面心跳误报「数据不会自动更新」。
+    names = ("heartbeat-live.json", "heartbeat.json", "heartbeat-live.dryrun.json")
+    candidates: list[tuple[datetime | None, str, dict]] = []
+    for name in names:
+        path = Path(cfg.data.state_dir) / name
+        if not path.exists():
+            continue
+        raw = read_json(path, default=None)
+        if not isinstance(raw, dict):
+            continue
+        try:
+            ts = datetime.fromisoformat(str(raw.get("ts")))
+        except (TypeError, ValueError):
+            ts = None
+        if ts is not None and ts.tzinfo is None:
+            ts = ts.replace(tzinfo=timezone.utc)
+        candidates.append((ts, name, raw))
+    latest = max(candidates, key=lambda c: (c[0] is not None, c[0] or datetime.min.replace(tzinfo=timezone.utc)),
+                 default=None)
+    beat_name, raw_beat = (latest[1], latest[2]) if latest else (None, None)
     heartbeat = None
     if raw_beat:
-        try:
-            beat_ts = datetime.fromisoformat(str(raw_beat.get("ts")))
-        except (TypeError, ValueError):
-            beat_ts = None
-        if beat_ts is not None and beat_ts.tzinfo is None:
-            beat_ts = beat_ts.replace(tzinfo=timezone.utc)
+        beat_ts = latest[0]
         age = (now - beat_ts).total_seconds() if beat_ts is not None else None
         # 循环每 poll_seconds 醒一次；3 倍还没心跳就按掉线算，不等到下一根 bar 才报警
         stale_after = max(600, 3 * int(cfg.execution.poll_seconds))

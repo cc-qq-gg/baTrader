@@ -509,6 +509,27 @@ def test_health_reads_live_heartbeat_file(tmp_path):
     assert "heartbeat_missing" not in data["problems"]
 
 
+def test_health_prefers_newest_heartbeat_over_legacy_paper_file(tmp_path):
+    """配置还是 paper 但部署跑 live --loop 时，遗留的旧 heartbeat.json 不能压过新心跳。"""
+    cfg = _cfg(tmp_path)
+    run_and_save(cfg, _trend_panel())
+    old = (datetime.now(timezone.utc) - timedelta(hours=48)).isoformat(timespec="seconds")
+    _beat(cfg, ts=old, status="ok", mode="paper")
+    state = cfg.data.state_dir
+    (state / "heartbeat-live.json").write_text(json.dumps({
+        "ts": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "iteration": 7, "status": "data_only", "mode": "live",
+        "symbols": {"BTCUSDT": "2020-02-19 20:00:00"},
+    }), encoding="utf-8")
+
+    data = _client(cfg).get("/api/health").json()
+
+    assert data["heartbeat"]["source"] == "heartbeat-live.json"
+    assert data["heartbeat"]["stale"] is False
+    assert data["healthy"] is True
+    assert "heartbeat_stale" not in data["problems"]
+
+
 def test_health_flags_missing_and_stale_heartbeat(tmp_path):
     cfg = _cfg(tmp_path)
     run_and_save(cfg, _trend_panel())
