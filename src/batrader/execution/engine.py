@@ -12,7 +12,7 @@ import pandas as pd
 
 from ..config import AppConfig
 from ..data.pipeline import load_panel
-from ..data.validate import interval_ms
+from ..data.validate import interval_ms, is_on_grid
 from ..logging_setup import AuditLog, utc_now_iso
 from ..notify import hooks
 from ..strategy.momentum import compute_momentum, compute_weights
@@ -147,6 +147,17 @@ class PaperEngine:
         )
 
         last_ts = pd.Timestamp(st.last_bar) if st.last_bar else None
+        if last_ts is not None and not is_on_grid(last_ts, interval_ms(self.cfg.strategy.interval)):
+            # 状态来自另一个周期（如 4h 切 6h）：补跑会误回放旧网格，拒绝推进等人工 reset
+            self._audit("execution", "skip", reason="state_interval_mismatch", last_bar=st.last_bar,
+                        interval=self.cfg.strategy.interval)
+            if self.notify_enabled:
+                hooks.alert(
+                    self.cfg, mode=self.cfg.execution.mode, reason="state_interval_mismatch",
+                    detail=f"纸面状态 last_bar={st.last_bar} 不在 {self.cfg.strategy.interval} 网格上，"
+                           "确认后运行 batrader paper --reset",
+                )
+            return StepResult(skipped=True, reason="state_interval_mismatch")
         pending = weights.index if last_ts is None else weights.index[weights.index > last_ts]
         if limit_pending and len(pending) > self.cfg.execution.catchup_limit:
             self._audit(

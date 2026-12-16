@@ -92,7 +92,7 @@ def _bars_between(open_bar, close_bar, step_seconds: float) -> int | None:
     return int(round((end - start).total_seconds() / step_seconds))
 
 
-def read_legs(path, *, interval: str = "4h", limit: int = LEG_LIMIT,
+def read_legs(path, *, interval: str, limit: int = LEG_LIMIT,
               max_bytes: int = MAX_TAIL_BYTES) -> dict:
     """返回 {"legs": 已平仓腿（新→旧）, "open": 仍在持仓的开仓}，任何异常都退化成空。"""
     step_seconds = interval_ms(interval) / 1000.0

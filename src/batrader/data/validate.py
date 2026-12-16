@@ -24,6 +24,36 @@ def interval_ms(interval: str) -> int:
     return INTERVAL_MS[interval]
 
 
+def mode_gap_ms(times) -> int | None:
+    """相邻时间戳的正间隔众数（毫秒）；不足两根返回 None。"""
+    s = pd.Series(pd.to_datetime(times)).reset_index(drop=True)
+    diffs = s.diff().dropna()
+    positive = diffs[diffs > pd.Timedelta(0)]
+    return int(positive.mode().iloc[0].value // 1_000_000) if not positive.empty else None
+
+
+def interval_mismatch_ms(times, expected_ms: int) -> int | None:
+    """时间序列与期望周期不一致时返回检测到的间隔，否则 None。
+
+    同时核对众数间隔与 epoch 对齐：换周期后残留的旧周期行既可能间隔不同，
+    也可能落在新周期的非整点位置（如 6h 网格上的 16:00/20:00）。
+    """
+    actual = mode_gap_ms(times)
+    if actual is not None and actual != expected_ms:
+        return actual
+    epoch_ms = pd.Series(pd.to_datetime(times)).astype("datetime64[ms]").astype("int64")
+    if bool((epoch_ms % expected_ms != 0).any()):
+        # 众数间隔恰好等于期望时仍可能有部分旧周期行落在网格外；用 -1 表示非等距偏移
+        return actual if actual is not None and actual != expected_ms else -1
+    return None
+
+
+def is_on_grid(ts, step_ms: int) -> bool:
+    """单个时间戳是否落在 epoch 对齐的当前周期网格上。"""
+    epoch_ms = int(pd.Timestamp(ts).value // 1_000_000)
+    return epoch_ms % step_ms == 0
+
+
 def validate_klines(
     df: pd.DataFrame,
     interval: str,

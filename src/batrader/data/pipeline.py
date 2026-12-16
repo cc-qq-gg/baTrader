@@ -18,10 +18,22 @@ from .store import (
     read_klines_csv,
     write_json,
 )
-from .validate import interval_ms, validate_klines
+from .validate import interval_mismatch_ms, interval_ms, validate_klines
 
 
 _REST_COLUMNS = ["ts", "open", "high", "low", "close", "volume", "close_time"]
+
+
+def _interval_mismatch(df: pd.DataFrame, expected_ms: int) -> int | None:
+    if df.empty or len(df) < 2:
+        return None
+    return interval_mismatch_ms(df["candle_begin_time"], expected_ms)
+
+
+def _interval_mismatch_error(symbol: str, actual_ms: int | None, cfg: AppConfig) -> str:
+    expected_ms = interval_ms(cfg.strategy.interval)
+    return (f"interval_mismatch: {symbol} 现有 K 线周期 {actual_ms}ms ≠ 配置 "
+            f"{cfg.strategy.interval}（{expected_ms}ms），先运行 batrader fetch --full")
 
 
 def _rest_frame(rows: list[list]) -> pd.DataFrame:
@@ -68,6 +80,7 @@ def fetch_recent(
     client = client or vision.build_client(proxy=cfg.execution.proxy)
     now = now or datetime.now(timezone.utc).replace(tzinfo=None)
     step = pd.Timedelta(milliseconds=interval_ms(cfg.strategy.interval))
+    expected_ms = interval_ms(cfg.strategy.interval)
     base = (cfg.execution.data_api_base or "https://data-api.binance.vision").rstrip("/")
     report: dict[str, dict] = {}
 
@@ -89,6 +102,12 @@ def fetch_recent(
         for symbol in universe:
             path = cfg.data.klines_path(symbol)
             existing = read_klines_csv(path)
+            mismatch = _interval_mismatch(existing, expected_ms)
+            if mismatch is not None:
+                msg = _interval_mismatch_error(symbol, mismatch, cfg)
+                audit.error("fetch", msg, symbol=symbol)
+                report[symbol] = {"ok": False, "error": msg, "reason": "interval_mismatch"}
+                continue
             try:
                 resp = client.get(
                     f"{base}/api/v3/klines",
@@ -167,6 +186,7 @@ def fetch_all(
     today = datetime.now(timezone.utc).date()
     end = today + timedelta(days=1)
     report: dict[str, dict] = {}
+    expected_ms = interval_ms(cfg.strategy.interval)
 
     try:
         for symbol in universe:
@@ -175,6 +195,12 @@ def fetch_all(
             start = date.fromisoformat(cfg.strategy.start)
             if not full and path.exists():
                 existing = read_klines_csv(path)
+                mismatch = _interval_mismatch(existing, expected_ms)
+                if mismatch is not None:
+                    msg = _interval_mismatch_error(symbol, mismatch, cfg)
+                    audit.error("fetch", msg, symbol=symbol)
+                    report[symbol] = {"ok": False, "error": msg, "reason": "interval_mismatch"}
+                    continue
                 if not existing.empty:
                     last = existing["candle_begin_time"].max()
                     # 回溯一个月，覆盖月包晚发布/边界修正
@@ -281,10 +307,14 @@ def load_panel(cfg: AppConfig, *, limit_ffill: int = 6,
     延续到更新的时间戳，单看 panel 无法判断某个标的其实已经掉队。
     """
     closes = {}
+    expected_ms = interval_ms(cfg.strategy.interval)
     for symbol in cfg.strategy.universe:
         df = read_klines_csv(cfg.data.klines_path(symbol))
         if df.empty:
             continue
+        mismatch = _interval_mismatch(df, expected_ms)
+        if mismatch is not None:
+            raise RuntimeError(_interval_mismatch_error(symbol, mismatch, cfg))
         if last_times is not None:
             last_times[symbol] = pd.Timestamp(df["candle_begin_time"].max())
         s = df.set_index("candle_begin_time")["close"].astype(float)

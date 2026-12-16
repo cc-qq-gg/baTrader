@@ -28,7 +28,7 @@ from ..config import AppConfig, load_config
 from ..logging_setup import AuditLog
 from ..strategy.backtest import run_and_save
 from .pipeline import load_panel, validate_all
-from .validate import interval_ms
+from .validate import interval_mismatch_ms, interval_ms
 from .store import atomic_write_csv, build_manifest, read_json, read_klines_csv, write_json
 
 HANDOFF_NAME = "build_handoff.json"
@@ -132,12 +132,6 @@ def frames_from_handoff(handoff: dict | None) -> dict[str, pd.DataFrame]:
     return out
 
 
-def _mode_gap_ms(times) -> int | None:
-    diffs = pd.to_datetime(times).diff().dropna()
-    positive = diffs[diffs > pd.Timedelta(0)]
-    return int(positive.mode().iloc[0].value // 1_000_000) if not positive.empty else None
-
-
 def merge_into_klines(cfg: AppConfig, frames: dict[str, pd.DataFrame],
                       *, audit: AuditLog | None = None) -> dict[str, dict]:
     """把交接的原始行并进归档 CSV；只动交接里出现的标的，缺的标的原样保留。
@@ -156,10 +150,9 @@ def merge_into_klines(cfg: AppConfig, frames: dict[str, pd.DataFrame],
         path = cfg.data.klines_path(symbol)
         existing = read_klines_csv(path)
         incoming = _normalize(frame)
-        existing_gap = _mode_gap_ms(existing["candle_begin_time"]) if not existing.empty else None
-        incoming_gap = _mode_gap_ms(incoming["candle_begin_time"])
-        actual_gap = next((g for g in (existing_gap, incoming_gap)
-                           if g is not None and g != expected_ms), None)
+        existing_gap = interval_mismatch_ms(existing["candle_begin_time"], expected_ms) if not existing.empty else None
+        incoming_gap = interval_mismatch_ms(incoming["candle_begin_time"], expected_ms)
+        actual_gap = existing_gap if existing_gap is not None else incoming_gap
         if actual_gap is not None:
             report[symbol] = {"ok": False, "error": "interval_mismatch",
                               "expected_ms": expected_ms, "actual_ms": actual_gap}
