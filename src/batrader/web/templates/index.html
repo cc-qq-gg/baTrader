@@ -169,6 +169,39 @@
 
   #bottomGrid{grid-template-columns:minmax(0,1fr)}
 
+  /* 纯前端回测 */
+  .bt-controls{display:flex;flex-wrap:wrap;align-items:flex-end;gap:8px 12px;margin-bottom:6px}
+  .bt-field{display:flex;flex-direction:column;gap:4px;min-width:0}
+  .bt-field select,.bt-field input[type=number]{background:#0e1521;border:1px solid var(--line);color:var(--text);
+    border-radius:8px;padding:5px 8px;font-size:12px;font-family:inherit;min-height:30px}
+  .bt-field select{max-width:280px}
+  .bt-field input[type=number]{width:86px;font-variant-numeric:tabular-nums}
+  .bt-field select:focus,.bt-field input:focus{outline:none;border-color:#2c5f58}
+  .bt-syms{display:flex;gap:6px;flex-wrap:wrap;min-height:30px;align-items:center}
+  .bt-check{display:inline-flex;align-items:center;gap:4px;padding:3px 8px;border:1px solid var(--line);border-radius:999px;
+    background:#0e1521;color:var(--blue);font-size:11.5px;cursor:pointer;user-select:none}
+  .bt-check input{accent-color:var(--teal);margin:0}
+  .bt-run{background:#0f2422;border:1px solid #1f4f4a;color:var(--teal);border-radius:9px;padding:6px 14px;
+    font-size:12px;font-family:inherit;cursor:pointer;min-height:30px;margin-left:auto}
+  .bt-run:hover{border-color:#2c6f66;color:#7ff0e2}
+  .bt-run[disabled]{opacity:.55;cursor:default}
+  .bt-preset-note{font-size:11px;color:var(--dim);margin-bottom:8px;min-height:16px}
+  .bt-meta{font-size:11px;color:var(--muted);margin:4px 0 10px;display:flex;flex-wrap:wrap;gap:4px 12px}
+  .bt-grid{display:grid;grid-template-columns:minmax(0,1fr);gap:12px;align-items:start}
+  .bt-table td:not(:first-child),.bt-table th:not(:first-child){text-align:right}
+  .bt-table td{font-variant-numeric:tabular-nums}
+  .bt-table th{white-space:nowrap}
+  .bt-chartbox{background:#0e1521;border:1px solid #1b2434;border-radius:9px;padding:8px 9px}
+  .bt-chartbox canvas{display:block;width:100%;height:190px}
+  .bt-legend{display:flex;gap:12px;font-size:10.5px;color:var(--muted);margin-bottom:4px;flex-wrap:wrap}
+  .bt-legend b{font-weight:600}
+  .bt-yearly{margin-top:10px}
+  .bt-yearly table{font-size:12px}
+  .bt-yearly td:not(:first-child),.bt-yearly th:not(:first-child){text-align:right;font-variant-numeric:tabular-nums}
+  .bt-yrbar{display:inline-block;height:6px;border-radius:4px;background:rgba(74,222,128,.55);vertical-align:middle;min-width:2px;max-width:120px}
+  .bt-yrbar.down{background:rgba(248,113,113,.55)}
+  .bt-status-err{color:var(--red)}
+
   /* 桌面：≥760px 切双列与更大图表 */
   @media(min-width:760px){
     body{font-size:14px}
@@ -203,6 +236,8 @@
     .momrow{grid-template-columns:26px 92px minmax(0,1fr) 66px 54px;gap:10px;padding:6px 8px}
     .kv{grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:10px}
     .kv .v{font-size:15px}
+    .bt-grid{grid-template-columns:minmax(0,1.1fr) minmax(0,1fr);gap:16px}
+    .bt-field select{max-width:330px}
     #bottomGrid{grid-template-columns:repeat(2,minmax(0,1fr))}
     footer{margin-top:26px;font-size:12px}
   }
@@ -215,7 +250,7 @@
     <div>
       <h1>{{ cfg.strategy.name }}<span class="sub">{{ cfg.strategy.interval }} · 价格/MA{{ cfg.strategy.n }} · 前 {{ cfg.strategy.top_k }} 名 · 开仓 &gt;{{ (cfg.strategy.entry*100)|round(1) }}% · 平仓 &lt;{{ (cfg.strategy.exit*100)|round(1) }}%</span></h1>
       <div class="tiny muted" style="margin-top:5px">
-        {{ cfg.strategy.universe|join(' / ') }} · Binance Vision 4h 现货{% if data_last %} · 数据截至 {{ data_last[:16] }}{% endif %} · {{ now }}
+        {{ cfg.strategy.universe|join(' / ') }} · Binance Vision {{ cfg.strategy.interval }} 现货{% if data_last %} · 数据截至 {{ data_last[:16] }}{% endif %} · {{ now }}
       </div>
     </div>
     <div class="badges">
@@ -342,6 +377,66 @@
     {% endif %}
   </div>
   {% endif %}
+
+  <section class="card mb16" id="frontendBacktest">
+    <div class="panel-head">
+      <h2>纯前端回测</h2>
+      <span class="hint" id="btStatus">准备中…</span>
+    </div>
+    <div class="bt-controls">
+      <div class="bt-field">
+        <span class="k">币种</span>
+        <div class="bt-syms" id="btSymbols">
+          {% for sym in backtest_cfg.defaults.universe %}
+          <label class="bt-check"><input type="checkbox" value="{{ sym }}" checked>{{ sym }}</label>
+          {% endfor %}
+        </div>
+      </div>
+      <div class="bt-field">
+        <span class="k">参数预设</span>
+        <select id="btPreset">
+          <option value="__default">当前策略 · {{ cfg.strategy.interval }} · N{{ cfg.strategy.n }} · {{ '%g'|format(cfg.strategy.entry*100) }}% / {{ '%g'|format(cfg.strategy.exit*100) }}%</option>
+          {% for p in backtest_cfg.presets %}
+          <option value="{{ p.id }}">{{ p.label }} — {{ p.note }}</option>
+          {% endfor %}
+          <option value="__custom">自定义参数</option>
+        </select>
+      </div>
+      <div class="bt-field">
+        <span class="k">周期</span>
+        <select id="btInterval">
+          {% for iv in backtest_cfg.intervals %}
+          <option value="{{ iv }}"{% if iv == cfg.strategy.interval %} selected{% endif %}>{{ iv }}</option>
+          {% endfor %}
+        </select>
+      </div>
+      <div class="bt-field"><span class="k">N（均线根数）</span><input id="btN" type="number" min="2" step="1" value="{{ cfg.strategy.n }}"></div>
+      <div class="bt-field"><span class="k">开仓阈值 %</span><input id="btEntry" type="number" step="0.5" value="{{ '%g'|format(cfg.strategy.entry*100) }}"></div>
+      <div class="bt-field"><span class="k">平仓阈值 %</span><input id="btExit" type="number" step="0.5" value="{{ '%g'|format(cfg.strategy.exit*100) }}"></div>
+      <div class="bt-field"><span class="k">Top K</span><input id="btTopK" type="number" min="1" step="1" value="{{ cfg.strategy.top_k }}"></div>
+      <button class="bt-run" id="btRun" type="button">运行回测</button>
+    </div>
+    <div class="bt-preset-note" id="btPresetNote">默认当前策略；价格/MA{{ cfg.strategy.n }} 动量，滞回开平仓，成本按 {{ '%g'|format(cfg.strategy.cost_bps) }}bp / {{ '%g'|format(cfg.strategy.cost_bps_stress) }}bp 双口径计算。</div>
+    <div class="issue error" id="btError" hidden></div>
+    <div id="btResult" hidden>
+      <div class="bt-meta" id="btMeta"></div>
+      <div class="bt-grid">
+        <div class="tablewrap">
+          <table class="bt-table" id="btMetrics"></table>
+        </div>
+        <div class="bt-chartbox">
+          <div class="bt-legend">
+            <span><b style="color:#f5b84b">●</b> 10bp 主口径</span>
+            <span><b style="color:#2dd4bf">●</b> 20bp 压力口径</span>
+            <span class="muted">对数轴 · 起点归一</span>
+          </div>
+          <canvas id="btChart"></canvas>
+          <div class="tiny muted" id="btChartNote"></div>
+        </div>
+      </div>
+      <div class="bt-yearly" id="btYearly"></div>
+    </div>
+  </section>
 
   <div class="card mb16">
     <h2>纸面账户（{{ cfg.execution.mode }}）</h2>
@@ -529,13 +624,16 @@
 
   <footer>
     <div class="note">
-      口径说明：本页回测使用 Binance Vision 4h 现货 K 线；bigA 里的卡片使用 OKX 5m 重采样。
+      口径说明：本页回测使用 Binance Vision {{ cfg.strategy.interval }} 现货 K 线；bigA 里的卡片使用 OKX 5m 重采样。
       两者数据源不同，累计收益与回撤会有差异，不应逐位对比，应比较量级与行为特征。
       当前执行模式 {{ cfg.execution.mode }}；实盘接入前必须具备密钥隔离、幂等下单与对账。
     </div>
   </footer>
 </div>
 
+<script>window.BA_BACKTEST = {{ backtest_cfg|tojson }};</script>
+<script src="/static/backtest.js"></script>
+<script src="/static/backtest_ui.js"></script>
 {% if has_result %}
 <script src="/static/vendor/lightweight-charts.standalone.production.js"></script>
 <script>

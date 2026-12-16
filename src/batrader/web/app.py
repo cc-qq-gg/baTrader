@@ -27,7 +27,8 @@ from ..data.validate import interval_ms
 from ..execution.state import PaperState, StateCorrupt, load_state
 from ..logging_setup import tail_audit
 from ..strategy.momentum import compute_momentum, compute_weights, momentum_snapshot
-from . import auth, refresh, tls
+from . import auth, feed, refresh, tls
+from .presets import PRESETS
 
 TEMPLATE_DIR = Path(__file__).parent / "templates"
 STATIC_DIR = Path(__file__).parent / "static"
@@ -541,6 +542,44 @@ def create_app(cfg: AppConfig | None = None, *, secrets: dict | None = None) -> 
         # 上限必须夹住：tail_audit 把整个目录解析完才切片，limit=0 会返回全量
         return {"events": tail_audit(cfg.logging.dir, limit=max(1, min(limit, AUDIT_LIMIT_MAX)))}
 
+    @app.get("/api/backtest-data")
+    def api_backtest_data(request: Request, interval: str | None = None):
+        """纯前端回测的价格序列（BTRD 二进制）：gzip + 强 ETag/304 + 服务端按文件指纹缓存。"""
+        wanted = interval or cfg.strategy.interval
+        supported = feed.supported_intervals(cfg)
+        if wanted not in supported:
+            return JSONResponse(
+                {"ok": False, "error": "unsupported_interval",
+                 "detail": f"周期 {wanted} 不可用（当前可由 {cfg.strategy.interval} 无损聚合："
+                           f"{', '.join(supported)}）",
+                 "intervals": supported},
+                status_code=400, headers={"Cache-Control": "no-store"},
+            )
+        try:
+            payload = feed.load_series(cfg, wanted)
+        except feed.FeedError as exc:
+            return JSONResponse(
+                {"ok": False, "error": "data_unavailable", "detail": str(exc)},
+                status_code=404, headers={"Cache-Control": "no-store"},
+            )
+        except ValueError as exc:
+            return JSONResponse(
+                {"ok": False, "error": "bad_interval", "detail": str(exc)},
+                status_code=400, headers={"Cache-Control": "no-store"},
+            )
+        headers = {"ETag": payload.etag, "Cache-Control": "no-cache"}
+        if payload.modified:
+            headers["Last-Modified"] = payload.modified
+        inm = request.headers.get("if-none-match")
+        if inm and _etag_matches(inm, payload.etag):
+            return Response(status_code=304, headers=headers)
+        ims = request.headers.get("if-modified-since")
+        if not inm and ims and payload.modified and _not_modified_since(ims, payload.modified):
+            return Response(status_code=304, headers=headers)
+        headers["X-Backtest-Rows"] = str(payload.meta["rows"])
+        headers["X-Backtest-Interval-Ms"] = str(payload.meta["interval_ms"])
+        return Response(payload.data, media_type="application/octet-stream", headers=headers)
+
     @app.post("/api/refresh")
     def api_refresh_start():
         """默认关闭：看板是只读的，取数与重算归 CLI/cron，避免和交易进程抢同一批 CSV。"""
@@ -626,6 +665,24 @@ def create_app(cfg: AppConfig | None = None, *, secrets: dict | None = None) -> 
         kill = read_json(kill_path, default=None) if kill_path.exists() else None
         heartbeat = read_json(cfg.data.state_dir / "heartbeat.json", default=None)
         health = health_snapshot(cfg, result=result)
+        backtest_cfg = {
+            "defaults": {
+                "interval": cfg.strategy.interval,
+                "universe": list(cfg.strategy.universe),
+                "n": cfg.strategy.n,
+                "entry": cfg.strategy.entry,
+                "exit": cfg.strategy.exit,
+                "top_k": cfg.strategy.top_k,
+                "cost_bps": cfg.strategy.cost_bps,
+                "cost_bps_stress": cfg.strategy.cost_bps_stress,
+                "start": cfg.strategy.start,
+                "oos_start": cfg.strategy.oos_start,
+                "start_ms": _to_ms(cfg.strategy.start),
+                "oos_start_ms": _to_ms(cfg.strategy.oos_start),
+            },
+            "presets": PRESETS,
+            "intervals": feed.supported_intervals(cfg),
+        }
 
         return templates.TemplateResponse(
             request,
@@ -650,6 +707,7 @@ def create_app(cfg: AppConfig | None = None, *, secrets: dict | None = None) -> 
                 "allow_fetch": cfg.web.allow_fetch,
                 "data_last": str(panel.index[-1]) if panel is not None and not panel.empty else None,
                 "nav_lag": nav_lag_bars(cfg, result, panel),
+                "backtest_cfg": backtest_cfg,
                 "now": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
             },
             headers={"Cache-Control": "no-store"},
