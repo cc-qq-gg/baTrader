@@ -87,6 +87,9 @@ class ExecutionConfig:
     live_reconcile_tolerance_pct: float = 1.0
     live_min_rebalance_notional: float = 5.0
     live_fee_buffer: float = 0.002
+    # 待确认订单的宽限上限：从 bar 收盘算起，超过仍未查清就放弃并跳过该 bar，
+    # 否则一笔查不回来的单会把引擎永久卡住
+    live_pending_timeout_seconds: float = 900.0
     live_max_clock_skew_seconds: float = 5.0
     data_api_base: str = "https://data-api.binance.vision"
     # 缺密钥时默认只关交易、照常拉行情；true 则坚持拒绝启动（老部署的显式保险）
@@ -105,6 +108,8 @@ class ExecutionConfig:
             raise ConfigError("execution.live_max_clock_skew_seconds 必须为正")
         if not 0 <= self.live_fee_buffer < 0.05:
             raise ConfigError("execution.live_fee_buffer 应在 [0, 0.05) 内")
+        if self.live_pending_timeout_seconds <= 0:
+            raise ConfigError("execution.live_pending_timeout_seconds 必须为正")
 
 
 @dataclass(frozen=True)

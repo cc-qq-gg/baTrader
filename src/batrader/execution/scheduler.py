@@ -63,7 +63,7 @@ def run_loop(engine: PaperEngine, audit: AuditLog, *, poll_seconds: int = 300,
                     status = "data_only"
                 elif res.reason and res.reason.startswith(
                     ("stale_data", "stale_live_data", "symbol_not_ready", "no_data",
-                     "reconcile_drift", "exchange_")
+                     "reconcile_drift", "exchange_", "pending_order", "order_rejected")
                 ):
                     status = "error"
                 else:

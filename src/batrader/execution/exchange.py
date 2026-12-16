@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import re
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -21,6 +22,14 @@ class ExchangeError(RuntimeError):
 
 class CredentialsMissing(ExchangeError):
     pass
+
+
+class OrderStatusUnknown(ExchangeError):
+    """下单结果未知：可能已成交，也可能没到撮合引擎。必须按 clientOrderId 查回。"""
+
+
+class OrderRejected(ExchangeError):
+    """请求被明确拒绝（未进撮合/过滤器/权限）：重试不会成功，不能进待确认。"""
 
 
 @dataclass(frozen=True)
@@ -171,6 +180,9 @@ class BinanceExchange:
                 "defaultType": "spot",
                 "adjustForTimeDifference": True,
                 "fetchMarkets": ["spot"],
+                # RESULT 不含 fills，现货订单的手续费只能从 FULL 的成交明细里拿到；
+                # 用默认值会让每笔实盘成交的费用恒记为 0
+                "newOrderRespType": "FULL",
             },
         }
         if self.cfg.execution.proxy:
@@ -333,7 +345,8 @@ class BinanceExchange:
     ) -> OrderResult:
         qty = self.quantize_qty(symbol, qty)
         if qty <= 0:
-            raise ExchangeError(f"下单数量取整后为 0: {symbol} {side}")
+            # 取整后为 0 是确定性失败：重试和进待确认都不会改变结果
+            raise OrderRejected(f"下单数量取整后为 0: {symbol} {side}")
 
         raw = self._create(symbol, side, qty, cid)
         result = self._to_result(raw, symbol, side, cid, qty, price_hint)
@@ -348,8 +361,13 @@ class BinanceExchange:
                     self.audit.event("exchange", "order_timeout", **result.to_dict())
                 return result
             self.sleep(poll)
+            # 有 orderId 才走 orderId；只有 clientOrderId 时必须显式说明，否则会被当成 orderId 解析
             raw = self._retry(
-                lambda: self._ensure_trade().fetch_order(result.order_id or cid, self.to_ccxt(symbol)),
+                lambda: self._ensure_trade().fetch_order(
+                    result.order_id or cid,
+                    self.to_ccxt(symbol),
+                    {} if result.order_id else {"origClientOrderId": cid},
+                ),
                 f"fetch_order:{symbol}",
             )
             result = self._to_result(raw, symbol, side, cid, qty, price_hint, order_id=result.order_id)
@@ -358,9 +376,26 @@ class BinanceExchange:
         return result
 
     def fetch_by_cid(self, symbol: str, cid: str) -> dict | None:
+        """按 clientOrderId 查单。返回 None 表示交易所明确回答「没有这笔单」。
+
+        ccxt 只有 params 里带 origClientOrderId 时才按客户单号查；只传 id 会变成
+        orderId=<字符串>，现货接口按 LONG 解析必然报错，于是「查不到」和「查询失败」
+        被混成同一个结果，待确认订单永远无法收敛。
+        """
         try:
-            return self._ensure_trade().fetch_order(cid, self.to_ccxt(symbol))
-        except Exception:
+            return self._ensure_trade().fetch_order(
+                cid, self.to_ccxt(symbol), {"origClientOrderId": cid}
+            )
+        except Exception as exc:  # noqa: BLE001 - 需要区分「不存在」与「查不动」
+            if _order_absent(exc):
+                return None
+            raise OrderStatusUnknown(f"查询订单失败 {symbol} {cid}: {exc}") from exc
+
+    def _find_order(self, symbol: str, cid: str) -> dict | None:
+        """下单一侧的查回：查不动就当没查到，由调用方按错误类型继续判断。"""
+        try:
+            return self.fetch_by_cid(symbol, cid)
+        except OrderStatusUnknown:
             return None
 
     def open_orders(self, symbol: str) -> list[dict]:
@@ -397,21 +432,24 @@ class BinanceExchange:
                 return client.create_order(self.to_ccxt(symbol), "market", side, qty, None, params)
             except Exception as exc:  # noqa: BLE001 - 需要按错误类型分流
                 last_exc = exc
-                found = self.fetch_by_cid(symbol, cid)
+                found = self._find_order(symbol, cid)
                 if found is not None:
                     if self.audit:
                         self.audit.event("exchange", "order_recovered", symbol=symbol, side=side, cid=cid)
                     return found
-                text = str(exc).lower()
-                if "duplicate" in text or "clientorderid" in text:
-                    raise ExchangeError(f"clientOrderId 冲突且未查到订单: {cid}") from exc
-                if not _retryable(exc) or i == attempts - 1:
+                if _is_duplicate(exc):
+                    # 原单确实存在，但这一轮查不动：只能如实上报未知，不能当失败重下
+                    raise OrderStatusUnknown(f"clientOrderId 冲突且未查到订单: {cid}") from exc
+                if _definite_reject(exc):
+                    # 官方明确「没到撮合引擎」/ 余额不足 / 过滤器失败：重试不会成功
+                    raise OrderRejected(f"下单被拒 {symbol} {side} {qty}: {exc}") from exc
+                if i == attempts - 1:
                     break
                 self.sleep(1.0 * (i + 1))
                 if self.audit:
                     self.audit.event("exchange", "order_retry", symbol=symbol, side=side, attempt=i + 1,
                                      error=type(exc).__name__)
-        raise ExchangeError(f"下单失败 {symbol} {side} {qty}: {last_exc}") from last_exc
+        raise OrderStatusUnknown(f"下单结果未知 {symbol} {side} {qty}: {last_exc}") from last_exc
 
     def _to_result(
         self,
@@ -469,3 +507,52 @@ def _retryable(exc: Exception) -> bool:
     text = str(exc).lower()
     marks = ("network", "timeout", "unavailable", "ratelimit", "ddos", "requesttimeout", "connection")
     return any(m in name for m in marks) or any(m in text for m in ("timeout", "temporarily unavailable"))
+
+
+# 官方 errors 文档的口径：
+# -1006/-1007 明确写 execution status unknown；-1013 明确写请求没到撮合引擎；
+# -2013/-2026 是查询接口的「订单不存在」。其余按「可能已成交」保守处理。
+_CODE_RE = re.compile(r'"code"\s*:\s*(-?\d+)')
+_MSG_RE = re.compile(r'"msg"\s*:\s*"([^"]*)"')
+
+_ABSENT_CODES = frozenset({"-2013", "-2026"})
+# 这些错误码表示请求在 API 层就被拒了，订单不可能存在
+_DEFINITE_REJECT_CODES = frozenset({
+    "-1013",  # INVALID_MESSAGE: 请求没到撮合引擎
+    "-1014", "-1015", "-1016",
+    "-1100", "-1102", "-1111", "-1118", "-1130",
+    "-1021", "-1022",
+    "-2010",  # NEW_ORDER_REJECTED（duplicate 由 _is_duplicate 先分流）
+    "-2011", "-2015",
+})
+_DEFINITE_REJECT_CLASSES = (
+    "invalidorder", "badrequest", "authenticationerror", "permissiondenied",
+    "insufficientfunds", "argumentsrequired", "badsymbol", "notsupported",
+)
+
+
+def _error_code(exc: Exception) -> str | None:
+    match = _CODE_RE.search(str(exc))
+    return match.group(1) if match else None
+
+
+def _is_duplicate(exc: Exception) -> bool:
+    """-2010 + Duplicate order sent.：同一 clientOrderId 的原单还挂着，应当查回而不是重下。"""
+    text = (str(exc) + " " + (_MSG_RE.search(str(exc)).group(1) if _MSG_RE.search(str(exc)) else "")).lower()
+    return "duplicate" in text or "clientorderid is not correct" in text
+
+
+def _definite_reject(exc: Exception) -> bool:
+    """订单确定不存在：可以安全放弃，不需要进待确认。"""
+    code = _error_code(exc)
+    if code is not None:
+        return code in _DEFINITE_REJECT_CODES
+    return type(exc).__name__.lower() in _DEFINITE_REJECT_CLASSES
+
+
+def _order_absent(exc: Exception) -> bool:
+    """查询结果：交易所明确说这笔单不存在（含 90 天后归档）。"""
+    code = _error_code(exc)
+    if code is not None:
+        return code in _ABSENT_CODES
+    return type(exc).__name__.lower() in ("ordernotfound", "invalidorder")

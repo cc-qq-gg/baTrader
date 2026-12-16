@@ -41,6 +41,7 @@ catchup_limit = 2000        # 单次最多补处理的 bar 数，防止长时间
 poll_seconds = 300          # 调度轮询间隔；step 幂等，重复轮询不会重复成交
 live_max_staleness_hours = 9      # 实盘：最后收盘 bar 超过 9h 拒绝交易
 live_order_timeout_seconds = 45   # 市价单等待成交确认的上限
+live_pending_timeout_seconds = 900  # 待确认订单宽限：从 bar 收盘算起超时则放弃并跳过该 bar
 live_order_poll_seconds = 2.0     # 成交确认轮询间隔
 live_max_retries = 3              # 行情/余额/下单（按 clientOrderId 查回）重试次数
 live_reconcile_tolerance_pct = 1.0  # 本地与交易所权益/持仓漂移超过 1% 即拦截

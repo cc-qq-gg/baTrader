@@ -157,7 +157,7 @@ class FakeClient:
             self._apply(order, amount, close=True)
         return {k: v for k, v in order.items() if k != "_ccxt"}
 
-    def fetch_order(self, oid, symbol):
+    def fetch_order(self, oid, symbol, params=None):
         order = self.orders.get(oid)
         if order is None:
             raise RuntimeError("order not found")
@@ -581,3 +581,113 @@ def test_live_load_reports_state_recovery(tmp_path):
     recovered = [r for r in rows if r["event"] == "state_recovered"]
     assert recovered, "恢复了却没记录 = 出事后无从对账"
     assert "live_state" in recovered[0]["detail"]
+
+
+# ---------- 待确认订单必须有终态 ----------
+
+
+def test_pending_order_expires_and_bar_advances(tmp_path, monkeypatch):
+    """查不回来的单不能把引擎永久卡住：超过 deadline 就放弃并跳过该 bar。"""
+    cfg = _cfg(tmp_path)
+    panel = _panel()
+
+    class Unreachable(FakeClient):
+        def __init__(self, panel):
+            super().__init__(panel)
+            self.creates = 0
+
+        def create_order(self, *a, **kw):
+            self.creates += 1
+            raise RuntimeError(
+                'binance {"code":-1007,"msg":"Timeout waiting for response from backend server. '
+                'Send status unknown; execution status unknown."}'
+            )
+
+        def fetch_order(self, oid, symbol, params=None):
+            raise RuntimeError('binance {"code":-2013,"msg":"Order does not exist."}')
+
+    client = Unreachable(panel)
+    clock = {"t": 0.0}
+    monkeypatch.setattr("batrader.execution.exchange.time.monotonic", lambda: clock["t"])
+    engine = _engine(cfg, client, monkeyclock=clock, audit=AuditLog(cfg.logging.dir))
+    now = _now_after(panel)
+
+    first = engine.step(panel, now=now)
+    assert first.skipped and first.reason == "pending_order"
+    st = engine.load()
+    assert st.last_bar == str(panel.index[-2]) and len(st.pending_orders) == 1
+
+    second = engine.step(panel, now=now)
+    st = engine.load()
+    assert st.pending_orders == [], "超时后必须清掉阻塞，否则引擎永远出不来"
+    assert st.last_bar == str(panel.index[-1]), "放弃后要跳过该 bar，不能原地重试"
+    assert second.processed == 0
+
+    events = _audit_events(tmp_path)
+    assert [e for e in events if e["event"] == "pending_abandoned"]
+    assert [e for e in events if e["event"] == "bar_abandoned"]
+
+    attempts = client.creates
+    engine.step(panel, now=now)
+    assert client.creates == attempts, "跳过之后同一根 bar 不应再下单"
+
+
+def test_rejected_order_skips_bar_without_pending(tmp_path):
+    """确定性拒单（余额不足/参数非法）不应进待确认：进 pending 就是永久停摆。"""
+    cfg = _cfg(tmp_path)
+    panel = _panel()
+
+    class Rejecting(FakeClient):
+        def __init__(self, panel):
+            super().__init__(panel)
+            self.creates = 0
+
+        def create_order(self, symbol, type_, side, amount, price=None, params=None):
+            self.creates += 1
+            raise RuntimeError(
+                'binance {"code":-2010,"msg":"Account has insufficient balance for requested action."}'
+            )
+
+        def fetch_order(self, oid, symbol, params=None):
+            raise RuntimeError('binance {"code":-2013,"msg":"Order does not exist."}')
+
+    client = Rejecting(panel)
+    engine = _engine(cfg, client, audit=AuditLog(cfg.logging.dir))
+    now = _now_after(panel)
+
+    res = engine.step(panel, now=now)
+    st = engine.load()
+    assert res.skipped and res.reason == "order_rejected"
+    assert st.pending_orders == []
+    assert st.last_bar == str(panel.index[-1]), "拒单要推进 bar，不能原地循环"
+    assert st.last_target == [], "目标没达成就不能记成已达成"
+    assert st.positions == {}
+
+    events = _audit_events(tmp_path)
+    assert [e for e in events if e["event"] == "bar_skipped"]
+
+    attempts = client.creates
+    engine.step(panel, now=now)
+    assert client.creates == attempts, "跳过之后不应立刻重试同一根 bar"
+
+
+def test_recovered_fill_journals_delta_not_cumulative(tmp_path, monkeypatch):
+    """待确认单按增量入账：流水逐行累加，写订单累计值会让手续费与成交量重复计量。"""
+    cfg = _cfg(tmp_path)
+    panel = _panel()
+    client = FakeClient(panel, partial=True)
+    clock = {"t": 0.0}
+    monkeypatch.setattr("batrader.execution.exchange.time.monotonic", lambda: clock["t"])
+    engine = _engine(cfg, client, monkeyclock=clock)
+    now = _now_after(panel)
+
+    assert engine.step(panel, now=now).skipped
+    client.release = True
+    assert engine.step(panel, now=now).processed == 1
+
+    st = engine.load()
+    rows = [json.loads(x) for x in
+            (tmp_path / "data" / "state" / "live_journal.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert any(r.get("recovered") for r in rows)
+    total = sum(float(r.get("filled_qty") or 0.0) for r in rows)
+    assert total == pytest.approx(st.positions["BTCUSDT"], rel=1e-9)

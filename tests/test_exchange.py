@@ -8,6 +8,8 @@ from batrader.execution.exchange import (
     BinanceExchange,
     ExchangeError,
     MarketFilters,
+    OrderRejected,
+    OrderStatusUnknown,
     client_order_id,
     floor_to_step,
     round_to_tick,
@@ -86,7 +88,7 @@ class FakeClient:
         self.created.append(order)
         return order
 
-    def fetch_order(self, oid, symbol):
+    def fetch_order(self, oid, symbol, params=None):
         return self.created[-1]
 
 
@@ -152,7 +154,7 @@ def test_place_and_wait_polls_until_filled(tmp_path):
             self.open_order = order
             return order
 
-        def fetch_order(self, oid, symbol):
+        def fetch_order(self, oid, symbol, params=None):
             self.polls += 1
             if self.polls == 1:
                 return {**self.open_order, "status": "open", "filled": 0.0}
@@ -179,7 +181,7 @@ def test_place_and_wait_times_out_open(tmp_path, monkeypatch):
             self.open_order = order
             return order
 
-        def fetch_order(self, oid, symbol):
+        def fetch_order(self, oid, symbol, params=None):
             return self.open_order
 
     ex = BinanceExchange(cfg, client=NeverFill(), sleep=lambda s: clock.update(t=clock["t"] + s))
@@ -202,3 +204,117 @@ def test_fetch_panel_uses_config_symbols(tmp_path):
     assert list(panel.columns) == ["BTCUSDT"]
     assert panel.iloc[-1, 0] == pytest.approx(123.0)
     assert isinstance(panel.index, pd.DatetimeIndex)
+
+
+# ---------- 待确认订单的查回通道 ----------
+
+
+def test_fetch_by_cid_sends_orig_client_order_id(tmp_path):
+    """ccxt 只有 params 带 origClientOrderId 时才按客户单号查；只传 id 会变成 orderId。"""
+
+    class Recorder(FakeClient):
+        def __init__(self):
+            super().__init__()
+            self.calls: list[dict] = []
+
+        def fetch_order(self, oid, symbol, params=None):
+            self.calls.append({"id": oid, "symbol": symbol, "params": dict(params or {})})
+            return {"id": "o1", "clientOrderId": oid, "status": "closed",
+                    "filled": 1.0, "average": 100.0, "cost": 100.0}
+
+    client = Recorder()
+    ex = BinanceExchange(cfg := _cfg(tmp_path), client=client, sleep=lambda _: None)
+    assert ex.fetch_by_cid("BTCUSDT", "bt-abc") is not None
+    assert client.calls == [{"id": "bt-abc", "symbol": "BTC/USDT",
+                             "params": {"origClientOrderId": "bt-abc"}}]
+
+
+def test_fetch_by_cid_returns_none_only_when_order_absent(tmp_path):
+    class Absent(FakeClient):
+        def fetch_order(self, oid, symbol, params=None):
+            raise RuntimeError('binance {"code":-2013,"msg":"Order does not exist."}')
+
+    cfg = _cfg(tmp_path)
+    ex = BinanceExchange(cfg, client=Absent(), sleep=lambda _: None)
+    assert ex.fetch_by_cid("BTCUSDT", "bt-abc") is None
+
+
+def test_fetch_by_cid_raises_when_query_itself_fails(tmp_path):
+    """查询失败不能当成「没有这笔单」，否则未知单会被漏掉。"""
+
+    class Broken(FakeClient):
+        def fetch_order(self, oid, symbol, params=None):
+            raise RuntimeError('binance {"code":-1001,"msg":"Internal error."}')
+
+    cfg = _cfg(tmp_path)
+    ex = BinanceExchange(cfg, client=Broken(), sleep=lambda _: None)
+    with pytest.raises(OrderStatusUnknown):
+        ex.fetch_by_cid("BTCUSDT", "bt-abc")
+
+
+def test_duplicate_client_order_id_is_recovered_not_failed(tmp_path):
+    """-2010 Duplicate order sent. 说明原单还挂着，应当查回而不是当失败重下。"""
+
+    class Duplicate(FakeClient):
+        def create_order(self, *a, **kw):
+            raise RuntimeError('binance {"code":-2010,"msg":"Duplicate order sent."}')
+
+        def fetch_order(self, oid, symbol, params=None):
+            return {"id": "o9", "clientOrderId": oid, "status": "closed",
+                    "filled": 1.0, "average": 100.0, "cost": 100.0}
+
+    cfg = _cfg(tmp_path)
+    ex = BinanceExchange(cfg, client=Duplicate(), sleep=lambda _: None)
+    res = ex.place_and_wait("BTCUSDT", "buy", 1.0, "bt-dup", price_hint=100.0)
+    assert res.done and res.order_id == "o9"
+
+
+def test_definite_rejection_is_not_retried(tmp_path):
+    """-2010 余额不足属于确定失败：不重试，也不能当结果未知。"""
+
+    class Insufficient(FakeClient):
+        def __init__(self):
+            super().__init__()
+            self.creates = 0
+
+        def create_order(self, *a, **kw):
+            self.creates += 1
+            raise RuntimeError(
+                'binance {"code":-2010,"msg":"Account has insufficient balance for requested action."}'
+            )
+
+        def fetch_order(self, oid, symbol, params=None):
+            raise RuntimeError('binance {"code":-2013,"msg":"Order does not exist."}')
+
+    cfg = _cfg(tmp_path)
+    client = Insufficient()
+    ex = BinanceExchange(cfg, client=client, sleep=lambda _: None)
+    with pytest.raises(OrderRejected):
+        ex.place_and_wait("BTCUSDT", "buy", 1.0, "bt-x", price_hint=100.0)
+    assert client.creates == 1
+
+
+def test_unknown_execution_status_is_raised_after_retries(tmp_path):
+    """-1007 官方写 execution status unknown：重试完只能上报未知。"""
+
+    class Timeout(FakeClient):
+        def __init__(self):
+            super().__init__()
+            self.creates = 0
+
+        def create_order(self, *a, **kw):
+            self.creates += 1
+            raise RuntimeError(
+                'binance {"code":-1007,"msg":"Timeout waiting for response from backend '
+                'server. Send status unknown; execution status unknown."}'
+            )
+
+        def fetch_order(self, oid, symbol, params=None):
+            raise RuntimeError('binance {"code":-2013,"msg":"Order does not exist."}')
+
+    cfg = _cfg(tmp_path)
+    client = Timeout()
+    ex = BinanceExchange(cfg, client=client, sleep=lambda _: None)
+    with pytest.raises(OrderStatusUnknown):
+        ex.place_and_wait("BTCUSDT", "buy", 1.0, "bt-x", price_hint=100.0)
+    assert client.creates == cfg.execution.live_max_retries

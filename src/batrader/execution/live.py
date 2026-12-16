@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from datetime import datetime, timedelta, timezone
+from enum import Enum
 from pathlib import Path
 
 import pandas as pd
@@ -17,13 +18,30 @@ from ..notify import hooks
 from ..strategy.momentum import compute_momentum, compute_weights
 from .broker import PaperBroker
 from .engine import StepResult, _append_equity, _bar_snapshot, _now, _push_equity, _slippage_bps
-from .exchange import BinanceExchange, ExchangeError, OrderResult, client_order_id
+from .exchange import (
+    BinanceExchange,
+    ExchangeError,
+    OrderRejected,
+    OrderResult,
+    client_order_id,
+)
 from .health import balance_equity
 from .state import PaperState, append_journal, load_state, save_state
 
 
+class Outcome(str, Enum):
+    """一轮调仓的结局：决定 bar 能不能推进。"""
+
+    DONE = "done"        # 目标已达成
+    BLOCKED = "blocked"  # 结果未知，bar 不推进，下一轮先恢复
+
+
+class _BarSkipped(RuntimeError):
+    """本轮调仓被明确拒绝：原地重试永远是同一个结果，必须跳过这根 bar。"""
+
+
 class LiveEngine:
-    """信号仍按 4h 收盘计算；实盘只处理最近一根已收盘 bar，不补历史信号。"""
+    """信号按策略周期的收盘价计算；实盘只处理最近一根已收盘 bar，不补历史信号。"""
 
     def __init__(
         self,
@@ -187,7 +205,7 @@ class LiveEngine:
                         )
                         return StepResult(skipped=True, reason=f"reconcile_drift:{drift['pct']:.2f}%",
                                           equity=drift["exchange_equity"])
-                    if not self._resolve_pending(st, batch=batch):
+                    if not self._resolve_pending(st, now=now, batch=batch):
                         cids = [p["client_order_id"] for p in st.pending_orders]
                         self._alert("pending_order",
                                     f"{len(cids)} 笔订单仍未确认 {cids}，本轮不下新单")
@@ -237,12 +255,14 @@ class LiveEngine:
                     prices=bar_prices, equity=self._local_equity(st, bar_prices),
                 )
 
+            rejected = False
             if self.dry_run:
                 fills = self._dry_run_rebalance(st, target, bar_prices, bar, batch=batch)
                 result.fills.extend(fills)
             else:
                 try:
-                    if not self._execute_target(st, target, bar_prices, bar, batch=batch):
+                    outcome = self._execute_target(st, target, bar_prices, bar, batch=batch)
+                    if outcome is Outcome.BLOCKED:
                         self.save(st)
                         cids = [p["client_order_id"] for p in st.pending_orders]
                         self._alert("pending_order",
@@ -250,6 +270,11 @@ class LiveEngine:
                         return StepResult(processed=result.processed, fills=result.fills, skipped=True,
                                           reason="pending_order", equity=self._local_equity(st, bar_prices))
                     self._sync_balances(st, bar_prices)
+                except _BarSkipped as exc:
+                    # 确定性失败（拒单/参数/余额）：推进 bar 交给下一根信号，不原地循环
+                    self._audit("order", "bar_skipped", bar=str(bar), reason=str(exc))
+                    self.save(st)
+                    rejected = True
                 except ExchangeError as exc:
                     self._audit("exchange", "execution_error", bar=str(bar), error=str(exc))
                     self.save(st)
@@ -258,13 +283,18 @@ class LiveEngine:
                                       reason="exchange_error", equity=self._local_equity(st, bar_prices))
 
             st.last_bar = str(bar)
-            st.last_target = target_set
-            equity = self._local_equity(st, bar_prices)
-            _push_equity(st, str(bar), equity)
-            _append_equity(self.equity_path, st, bar, bar_prices, equity)
+            if rejected:
+                # 目标没达成就不能改 last_target，否则下一根不会重新发信号
+                result.skipped = True
+                result.reason = "order_rejected"
+            else:
+                st.last_target = target_set
+                equity = self._local_equity(st, bar_prices)
+                _push_equity(st, str(bar), equity)
+                _append_equity(self.equity_path, st, bar, bar_prices, equity)
+                result.equity = equity
             self.save(st)
             result.processed += 1
-            result.equity = equity
 
         if result.equity is None:
             result.equity = self._local_equity(st, prices)
@@ -344,8 +374,11 @@ class LiveEngine:
         return st
 
     def _execute_target(self, st: PaperState, target: dict[str, float], prices: dict[str, float], bar,
-                        *, batch: hooks.Batch | None = None) -> bool:
-        """先卖后买；任一单未确认即返回 False，last_bar 不推进，下轮先恢复。"""
+                        *, batch: hooks.Batch | None = None) -> Outcome:
+        """先卖后买；任一单未确认即返回 BLOCKED，last_bar 不推进，下轮先恢复。
+
+        确定性拒单会以 _BarSkipped 上抛，由调用方推进 bar（否则同一根 bar 会永远重试）。
+        """
         min_notional = self.cfg.execution.live_min_rebalance_notional
         buffer = self.cfg.execution.live_fee_buffer
 
@@ -367,7 +400,7 @@ class LiveEngine:
             cid = client_order_id(bar, sym, "sell")
             res = self._place(st, sym, "sell", qty, cid, price, equity, bar, target=sorted(target), batch=batch)
             if res is None or not res.done:
-                return False
+                return Outcome.BLOCKED
 
         free, total = self.exchange.balances()
         equity = self._balance_equity(free, total, prices)
@@ -395,9 +428,9 @@ class LiveEngine:
             cid = client_order_id(bar, sym, "buy")
             res = self._place(st, sym, "buy", qty, cid, price, equity, bar, target=sorted(target), batch=batch)
             if res is None or not res.done:
-                return False
+                return Outcome.BLOCKED
             free[self.quote] = max(0.0, free.get(self.quote, 0.0) - res.notional - res.fee_quote)
-        return True
+        return Outcome.DONE
 
     def _place(self, st: PaperState, symbol: str, side: str, qty: float, cid: str,
                price: float, equity: float, bar, *, target: list[str],
@@ -406,11 +439,21 @@ class LiveEngine:
                     cid=cid, price=price, target_after=target, dry_run=self.dry_run)
         try:
             res = self.exchange.place_and_wait(symbol, side, qty, cid, price_hint=price)
+        except OrderRejected as exc:
+            # 官方口径：-1013 请求没到撮合引擎，或 -2010 余额不足/过滤器失败——
+            # 原地重试是同一个结果，进 pending 只会把引擎锁死
+            self._audit("order", "rejected", bar=str(bar), symbol=symbol, side=side, qty=qty,
+                        cid=cid, error=str(exc))
+            self._alert("order_rejected",
+                        f"{symbol} {side} {qty} 被交易所拒绝（cid {cid}）：{exc}\n"
+                        f"本轮跳过该 bar，目标 {sorted(target)} 未执行")
+            raise _BarSkipped(f"{symbol} {side} rejected: {exc}") from exc
         except ExchangeError as exc:
             # 网络/超时后订单可能已存在，记入 pending，由下一轮按 clientOrderId 查回
             st.pending_orders.append({
                 "client_order_id": cid, "symbol": symbol, "side": side, "qty": qty,
                 "bar": str(bar), "attempts": 0, "status": "unknown",
+                "applied_filled": 0.0, "applied_fee": 0.0,
                 "signal_close": price, "target_after": target,
             })
             self._audit("order", "unknown", symbol=symbol, side=side, cid=cid, error=str(exc))
@@ -468,19 +511,81 @@ class LiveEngine:
                 })
             self._audit("order", "pending", **rec)
 
-    def _resolve_pending(self, st: PaperState, *, batch: hooks.Batch | None = None) -> bool:
+    @staticmethod
+    def _bar_ts(p: dict) -> pd.Timestamp | None:
+        bar = p.get("bar") or p.get("signal_bar")
+        if not bar:
+            return None
+        try:
+            return pd.Timestamp(bar)
+        except (TypeError, ValueError):
+            return None
+
+    def _pending_deadline(self, p: dict, *, step: pd.Timedelta,
+                          timeout: pd.Timedelta) -> pd.Timestamp | None:
+        """deadline 挂在 bar 上而不是首次见到的时间：同一根 bar 反复重下单不会续命。"""
+        bar = self._bar_ts(p)
+        return None if bar is None else bar + step + timeout
+
+    def _give_up(self, p: dict, *, reason: str, detail: str = "") -> None:
+        """放弃一笔无法确认的订单：清掉阻塞并留下一封必须人工核对的信。"""
+        self._audit("order", "pending_abandoned", cid=p.get("client_order_id"),
+                    symbol=p.get("symbol"), side=p.get("side"), qty=p.get("qty"),
+                    bar=p.get("bar"), reason=reason, detail=detail or None,
+                    applied_filled=p.get("applied_filled"), applied_fee=p.get("applied_fee"))
+        self._alert(
+            "order_unconfirmed",
+            f"{p.get('symbol')} {p.get('side')} {p.get('qty')} 结果未能确认"
+            f"（cid {p.get('client_order_id')}，{reason}），本轮已放弃并跳过该 bar。"
+            f"请核对交易所成交后执行 live --sync。",
+        )
+
+    def _resolve_pending(self, st: PaperState, *, now: datetime | None = None,
+                         batch: hooks.Batch | None = None) -> bool:
+        """把待确认订单推向终态：有成交就入账，明确失败或超过 deadline 就放弃。
+
+        返回 True 只代表「没有结果未知的单」；超时放弃同样算终结，会另行告警。
+        """
         if not st.pending_orders:
             return True
+        now = now or _now()
+        step = pd.Timedelta(milliseconds=interval_ms(self.cfg.strategy.interval))
+        timeout = pd.Timedelta(seconds=float(self.cfg.execution.live_pending_timeout_seconds))
         remaining: list[dict] = []
+        abandoned: list[dict] = []
         for p in st.pending_orders:
-            raw = self.exchange.fetch_by_cid(p["symbol"], p["client_order_id"])
-            if raw is None:
+            cid = p["client_order_id"]
+            deadline = self._pending_deadline(p, step=step, timeout=timeout)
+            expired = deadline is not None and pd.Timestamp(now) >= deadline
+
+            try:
+                raw = self.exchange.fetch_by_cid(p["symbol"], cid)
+            except ExchangeError as exc:  # 查不动 ≠ 没有这笔单
                 p["attempts"] = int(p.get("attempts", 0)) + 1
+                p["last_error"] = str(exc)
+                self._audit("order", "pending_unresolved", cid=cid, attempts=p["attempts"],
+                            deadline=None if deadline is None else str(deadline), error=str(exc))
+                if expired:
+                    self._give_up(p, reason="query_failed", detail=str(exc))
+                    abandoned.append(p)
+                    continue
                 remaining.append(p)
-                self._audit("order", "pending_unresolved", cid=p["client_order_id"], attempts=p["attempts"])
                 continue
+
+            if raw is None:
+                # 交易所明确回答「没有这笔单」：没进撮合，或者 90 天后已归档
+                p["attempts"] = int(p.get("attempts", 0)) + 1
+                self._audit("order", "pending_absent", cid=cid, attempts=p["attempts"],
+                            deadline=None if deadline is None else str(deadline))
+                if expired:
+                    self._give_up(p, reason="not_found")
+                    abandoned.append(p)
+                    continue
+                remaining.append(p)
+                continue
+
             res = self.exchange.result_from_raw(
-                raw, p["symbol"], p["side"], p["client_order_id"], float(p["qty"])
+                raw, p["symbol"], p["side"], cid, float(p["qty"])
             )
             new_filled = max(0.0, res.filled_qty - float(p.get("applied_filled", 0.0)))
             new_fee = max(0.0, res.fee_quote - float(p.get("applied_fee", 0.0)))
@@ -499,7 +604,9 @@ class LiveEngine:
                     "slippage_bps": slip,
                     "target_after": p.get("target_after") or [],
                     "recovered": True,
-                    **res.to_dict(),
+                    # 写本轮增量而不是订单累计值：ledger 逐行累加，写累计会重复计量
+                    **{**res.to_dict(), "qty": new_filled, "filled_qty": new_filled,
+                       "notional": new_filled * res.avg_price, "fee": new_fee},
                 })
                 self._audit("order", "recovered_fill", **res.to_dict())
                 self._report_fills(st, batch, [{
@@ -509,15 +616,29 @@ class LiveEngine:
                 }], bar=p.get("bar"))
             if res.failed:
                 self._audit("order", "rejected", **res.to_dict())
-            elif res.done:
+                continue
+            if res.done:
                 if new_filled <= 0:
                     self._audit("order", "empty_fill", **res.to_dict())
-            else:
-                p["applied_filled"] = max(float(p.get("applied_filled", 0.0)), res.filled_qty)
-                p["applied_fee"] = max(float(p.get("applied_fee", 0.0)), res.fee_quote)
-                p["status"] = res.status
-                remaining.append(p)
+                continue
+            p["applied_filled"] = max(float(p.get("applied_filled", 0.0)), res.filled_qty)
+            p["applied_fee"] = max(float(p.get("applied_fee", 0.0)), res.fee_quote)
+            p["status"] = res.status
+            if expired:
+                self._give_up(p, reason="still_open")
+                abandoned.append(p)
+                continue
+            remaining.append(p)
         st.pending_orders = remaining
+        bars = [b for b in (self._bar_ts(p) for p in abandoned) if b is not None]
+        if bars:
+            latest = max(bars)
+            if st.last_bar is None or pd.Timestamp(st.last_bar) < latest:
+                # 放弃的 bar 必须视为已处理：否则下一轮会重新生成同一根 bar 的信号，
+                # 查不回来的单每分钟重下一次，引擎永远回不到正常节奏
+                self._audit("execution", "bar_abandoned", bar=str(latest),
+                            bars=[str(b) for b in bars])
+                st.last_bar = str(latest)
         self.save(st)
         return not remaining
 
