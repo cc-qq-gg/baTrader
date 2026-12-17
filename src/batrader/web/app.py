@@ -8,10 +8,11 @@ import threading
 from datetime import datetime, timezone
 from email.utils import format_datetime, parsedate_to_datetime
 from pathlib import Path
+from urllib.parse import parse_qs, quote
 
 import pandas as pd
 from fastapi import FastAPI, Request
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from jinja2 import Undefined
@@ -40,6 +41,13 @@ GZIP_MIN_BYTES = 2048
 # 只留一份信号快照（键里已带最后一根 bar 与参数），看板进程重启即清空
 _SIGNAL_LOCK = threading.Lock()
 _SIGNAL_CACHE: tuple[tuple, dict] | None = None
+
+
+def _safe_next(raw: str | None) -> str:
+    """登录后跳转只接受站内相对路径，防 open redirect（//evil 也不行）。"""
+    if not raw or not raw.startswith("/") or raw.startswith("//"):
+        return "/"
+    return raw
 
 
 def _validators(paths) -> tuple[str, str | None]:
@@ -498,17 +506,89 @@ def create_app(cfg: AppConfig | None = None, *, secrets: dict | None = None) -> 
     if web_auth is not None:
         guard = auth.LoginGuard(auth.auth_state_path(cfg), web_auth)
 
+        def _set_session_cookie(response: Response, request: Request) -> None:
+            """登录态写进 HttpOnly cookie：Max-Age 为 session_days 天，HTTPS 下加 Secure。"""
+            response.set_cookie(
+                auth.SESSION_COOKIE,
+                auth.issue_session(web_auth),
+                max_age=web_auth.session_seconds,
+                httponly=True,
+                samesite="lax",
+                secure=request.url.scheme == "https",
+                path="/",
+            )
+
+        def _render_login(request: Request, *, next_path: str, error: str,
+                          username: str = "", status_code: int = 200, headers=None):
+            return templates.TemplateResponse(
+                request,
+                "login.html",
+                {
+                    "next": next_path,
+                    "error": error,
+                    "username": username,
+                    "session_days": web_auth.session_seconds // 86400,
+                    "max_failures": web_auth.max_failures,
+                },
+                status_code=status_code,
+                headers=headers,
+            )
+
         @app.middleware("http")
         async def require_basic_auth(request: Request, call_next):
-            """scrypt 每次质询要跑几十毫秒，放线程池里，别把事件循环钉住。"""
+            """scrypt 每次质询要跑几十毫秒，放线程池里，别把事件循环钉住。
+
+            显式带 Authorization 就按 Basic 校验（脚本/curl 兼容，也不会被残留 cookie
+            绕过错口令）；没带先认会话 cookie；都没有时 HTML 页面导航重定向到 /login
+            表单，API 仍回 401 + WWW-Authenticate 质询。
+            """
             if auth.is_open_path(request.url.path):
                 return await call_next(request)
-            denied = await run_in_threadpool(
-                auth.authorize, web_auth, guard, request.headers.get("authorization")
+            header = request.headers.get("authorization")
+            if header:
+                denied = await run_in_threadpool(auth.authorize, web_auth, guard, header)
+                if denied is not None:
+                    return denied
+                response = await call_next(request)
+                if not auth.verify_session(web_auth, request.cookies.get(auth.SESSION_COOKIE)):
+                    _set_session_cookie(response, request)
+                return response
+            if auth.verify_session(web_auth, request.cookies.get(auth.SESSION_COOKIE)):
+                return await call_next(request)
+            if request.method == "GET" and "text/html" in request.headers.get("accept", ""):
+                return RedirectResponse(url=f"/login?next={quote(request.url.path)}", status_code=303)
+            return await run_in_threadpool(auth.authorize, web_auth, guard, None)
+
+        @app.get("/login")
+        def login_page(request: Request):
+            next_path = _safe_next(request.query_params.get("next"))
+            if auth.verify_session(web_auth, request.cookies.get(auth.SESSION_COOKIE)):
+                return RedirectResponse(url=next_path, status_code=303)
+            return _render_login(request, next_path=next_path, error="")
+
+        @app.post("/login")
+        async def login_submit(request: Request):
+            body = (await request.body()).decode("utf-8", errors="replace")
+            form = parse_qs(body)
+            username = (form.get("username") or [""])[0].strip()
+            password = (form.get("password") or [""])[0]
+            next_path = _safe_next((form.get("next") or ["/"])[0])
+            ok, message, retry_after = await run_in_threadpool(
+                auth.authenticate, web_auth, guard, username, password
             )
-            if denied is not None:
-                return denied
-            return await call_next(request)
+            if not ok:
+                headers = {"Retry-After": str(retry_after)} if retry_after else None
+                return _render_login(request, next_path=next_path, error=message,
+                                     username=username, status_code=401, headers=headers)
+            response = RedirectResponse(url=next_path, status_code=303)
+            _set_session_cookie(response, request)
+            return response
+
+        @app.get("/logout")
+        def logout():
+            response = RedirectResponse(url="/login", status_code=303)
+            response.delete_cookie(auth.SESSION_COOKIE, path="/")
+            return response
 
     def load_result() -> dict:
         return read_json(cfg.data.backtest_dir / "result.json", default={}) or {}

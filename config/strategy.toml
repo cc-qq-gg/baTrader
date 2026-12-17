@@ -65,7 +65,8 @@ tls_hostnames = []
 enabled = true
 user = "admin"
 max_failures = 3       # 连续错 3 次
-lock_seconds = 3600    # 锁定一小时；计数落盘，pm2 重启不清零
+lock_seconds = 300     # 锁定 5 分钟；计数落盘，pm2 重启不清零
+session_days = 30      # 登录 cookie 有效期（天）；浏览器登录一次 30 天内免重新输入
 # 口令哈希写 config/secrets.toml 的 [web] password_hash，跑 `batrader web-passwd` 生成
 
 [logging]

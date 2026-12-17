@@ -80,6 +80,7 @@
   .refresh{flex:0 0 auto;margin-left:auto;background:#0e1521;border:1px solid var(--line);color:var(--muted);
     border-radius:9px;padding:6px 10px;font-size:11.5px;font-family:inherit;cursor:pointer}
   .refresh:hover{border-color:#34445f;color:var(--text)}
+  a.refresh{text-decoration:none}
   .refresh[disabled]{opacity:.5;cursor:default}
   .range-note{flex:1 1 100%;font-size:11px;color:var(--dim)}
 
@@ -295,6 +296,7 @@
     {% else %}
     <span class="refresh" aria-disabled="true" title="看板只返回已有数据，不会触发服务端取数。更新数据请在服务器上执行：batrader fetch && batrader backtest（或交给 cron）">只读看板</span>
     {% endif %}
+    {% if cfg.web.auth_enabled %}<a class="refresh" href="/logout" style="margin-left:0" title="清除本浏览器登录状态">退出</a>{% endif %}
     <span class="range-note" id="rangeNote">{{ (main.first or '')[:10] }} → {{ (main.last or '')[:10] }}</span>
   </div>
 

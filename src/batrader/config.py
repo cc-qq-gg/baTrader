@@ -121,6 +121,7 @@ class WebConfig:
     auth_user: str = ""
     auth_max_failures: int = 3
     auth_lock_seconds: int = 3600
+    auth_session_days: int = 30
     # tls = "auto" 时缺证书会自动自签；"off" 只在回环地址下允许
     tls: str = "auto"
     tls_dir: Path | None = None
@@ -135,6 +136,8 @@ class WebConfig:
             raise ConfigError("web.auth.max_failures 至少为 1")
         if self.auth_lock_seconds < 1:
             raise ConfigError("web.auth.lock_seconds 必须为正")
+        if self.auth_session_days < 1:
+            raise ConfigError("web.auth.session_days 必须为正")
 
 
 @dataclass(frozen=True)
@@ -240,6 +243,7 @@ def load_config(path: str | Path | None = None) -> AppConfig:
             auth_user=str(wb.get("auth", {}).get("user", "") or ""),
             auth_max_failures=int(wb.get("auth", {}).get("max_failures", 3)),
             auth_lock_seconds=int(wb.get("auth", {}).get("lock_seconds", 3600)),
+            auth_session_days=int(wb.get("auth", {}).get("session_days", 30)),
             tls=str(wb.get("tls", "auto")).lower(),
             tls_dir=root / wb.get("tls_dir", "certs"),
             tls_certfile=root / wb["tls_certfile"] if wb.get("tls_certfile") else None,

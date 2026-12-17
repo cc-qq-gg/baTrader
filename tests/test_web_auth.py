@@ -303,3 +303,126 @@ def test_web_passwd_roundtrip(tmp_path, capsys):
     assert authmod.verify_password("hunter2", stored)
     out = authmod.render_hash_hint(stored)
     assert "password_hash" in out and stored in out
+
+
+# ---------- 会话 cookie（登录一次 30 天免重新输入） ----------
+
+def _login(client, *, password=PW, next_path="/", username=USER):
+    return client.post("/login", data={"username": username, "password": password, "next": next_path},
+                       follow_redirects=False)
+
+
+def test_session_days_default_30_and_must_be_positive(tmp_path):
+    cfg = _cfg(tmp_path)
+    assert cfg.web.auth_session_days == 30
+    web_auth = authmod.resolve_web_auth(cfg, _secrets())
+    assert web_auth.session_seconds == 30 * 86400
+    bad = tmp_path / "config" / "bad.toml"
+    bad.write_text(BASE_TOML.format(auth='\n[web.auth]\nuser = "admin"\nsession_days = 0\n'), encoding="utf-8")
+    with pytest.raises(ConfigError):
+        load_config(bad)
+
+
+def test_login_sets_30_day_http_only_cookie_and_skips_basic(tmp_path):
+    cfg, app = _app(tmp_path)
+    client = TestClient(app)
+    page = client.get("/login")
+    assert page.status_code == 200 and "登录" in page.text and "30 天" in page.text
+
+    resp = _login(client)
+    assert resp.status_code == 303 and resp.headers["location"] == "/"
+    cookie = resp.headers["set-cookie"].lower()
+    assert authmod.SESSION_COOKIE in cookie
+    assert "max-age=2592000" in cookie
+    assert "httponly" in cookie and "samesite=lax" in cookie
+
+    # 不再携带 Authorization 也能访问（浏览器场景）
+    assert client.get("/api/health").status_code == 200
+    # 会话有效时访问登录页直接回首页
+    back = client.get("/login", follow_redirects=False)
+    assert back.status_code == 303 and back.headers["location"] == "/"
+
+
+def test_basic_success_also_issues_session_cookie(tmp_path):
+    cfg, app = _app(tmp_path)
+    client = TestClient(app)
+    resp = client.get("/api/health", headers=_basic(USER, PW))
+    assert resp.status_code == 200
+    cookie = resp.headers.get("set-cookie", "").lower()
+    assert authmod.SESSION_COOKIE in cookie and "max-age=2592000" in cookie
+    assert client.get("/api/health").status_code == 200, "Basic 成功后应记住登录，后续免带凭据头"
+
+
+def test_expired_cookie_is_rejected(tmp_path):
+    cfg, app = _app(tmp_path)
+    web_auth = authmod.resolve_web_auth(cfg, _secrets())
+    expired = authmod.issue_session(web_auth, now=time.time() - 31 * 86400)
+    client = TestClient(app)
+    client.cookies.set(authmod.SESSION_COOKIE, expired)
+    assert client.get("/api/health").status_code == 401
+
+
+def test_tampered_cookie_is_rejected(tmp_path):
+    cfg, app = _app(tmp_path)
+    web_auth = authmod.resolve_web_auth(cfg, _secrets())
+    token = authmod.issue_session(web_auth)
+    tampered = token[:-1] + ("A" if token[-1] != "A" else "B")
+    client = TestClient(app)
+    client.cookies.set(authmod.SESSION_COOKIE, tampered)
+    assert client.get("/api/health").status_code == 401
+    assert client.get("/api/health", headers=_basic(USER, PW)).status_code == 200, "基本认证仍可用"
+
+
+def test_session_cookie_cannot_be_replayed_after_password_change(tmp_path):
+    cfg, app = _app(tmp_path)
+    web_auth = authmod.resolve_web_auth(cfg, _secrets())
+    token = authmod.issue_session(web_auth)
+    app2 = create_app(cfg, secrets=_secrets("new-password-999"))
+    client = TestClient(app2)
+    client.cookies.set(authmod.SESSION_COOKIE, token)
+    assert client.get("/api/health").status_code == 401, "改口令必须让旧会话全部失效"
+
+
+def test_logout_clears_cookie(tmp_path):
+    cfg, app = _app(tmp_path)
+    client = TestClient(app)
+    _login(client)
+    assert client.get("/api/health").status_code == 200
+    out = client.get("/logout", follow_redirects=False)
+    assert out.status_code == 303 and out.headers["location"] == "/login"
+    assert client.get("/api/health").status_code == 401
+
+
+def test_login_form_shares_lockout(tmp_path):
+    cfg, app = _app(tmp_path)
+    client = TestClient(app)
+    for _ in range(3):
+        resp = _login(client, password="wrong")
+        assert resp.status_code == 401
+    locked = _login(client, password=PW)
+    assert locked.status_code == 401, "表单登录也必须受同一套失败锁定约束"
+    assert "锁定" in locked.text
+    assert "retry-after" in {k.lower() for k in locked.headers}
+
+
+def test_unauthenticated_browser_gets_login_page_redirect(tmp_path):
+    cfg, app = _app(tmp_path)
+    client = TestClient(app)
+    resp = client.get("/", headers={"accept": "text/html"}, follow_redirects=False)
+    assert resp.status_code == 303 and resp.headers["location"].startswith("/login")
+    # API 请求仍保持 401 + Basic 质询（兼容 curl / 旧脚本）
+    api = client.get("/api/health", headers={"accept": "application/json"})
+    assert api.status_code == 401 and "www-authenticate" in {k.lower() for k in api.headers}
+
+
+def test_login_redirects_back_only_to_local_paths(tmp_path):
+    cfg, app = _app(tmp_path)
+    client = TestClient(app)
+    resp = _login(client, next_path="https://evil.example/x")
+    assert resp.status_code == 303 and resp.headers["location"] == "/"
+
+
+def test_dashboard_renders_logout_link_when_auth_enabled(tmp_path):
+    cfg, app = _app(tmp_path)
+    body = TestClient(app).get("/", headers=_basic(USER, PW)).text
+    assert 'href="/logout"' in body
